@@ -11,7 +11,10 @@ pub struct File {
     pub path: str,
     /// `path` with symlinks resolved, so one file reached two ways is loaded once.
     pub real: str,
-    pub folder: str, pub text: str, pub on_disk: bool, pub blocks: Vec<Block> }
+    pub folder: str, pub text: str, pub on_disk: bool, pub blocks: Vec<Block>,
+    /// The next commit removes the file.
+    pub gone: bool,
+}
 
 /// `dir` holds `config`. ssh resolves relative includes against `.ssh` in `home`, and `${NAME}` in
 /// them from `env`, a list of `NAME=value`. `files[0]` is always the main config.
@@ -140,7 +143,7 @@ priv fn load_file(mut t: Tree, path: str, depth: u64) needs { std.sys.Fs } fails
     let folder = if depth == 0 { "" } else { folder_of(t.dir, path) }
     // config.d/work and config.d/work.conf would both be "work"; the later one keeps its full path.
     if depth > 0 && (folder.is_empty() || t.has_folder(folder)) { folder = path.clone() }
-    t.files.push(File { path: path.clone(), real, folder, text, on_disk: true, blocks })
+    t.files.push(File { path: path.clone(), real, folder, text, on_disk: true, blocks, gone: false })
     for p in patterns {
         for hit in glob(p) {
             if is_dir(hit) { continue }
@@ -162,7 +165,7 @@ pub fn load(dir: str, home: str, env: Vec<str> = []) -> Tree needs { std.sys.Fs 
     if std.sys.Fs.exists(main)? {
         load_file(mut t, main, 0)?
     } else {
-        t.files.push(File { path: main.clone(), real: main, folder: "", text: "", on_disk: false, blocks: parse("") })
+        t.files.push(File { path: main.clone(), real: main, folder: "", text: "", on_disk: false, blocks: parse(""), gone: false })
     }
     for p in patterns_under("$dir/$MANAGED_DIR") {
         for hit in glob(p) { load_file(mut t, hit, 1)? }
@@ -196,8 +199,65 @@ pub fn Tree.folder(mut t: Tree, folder: str) -> u64 needs { std.sys.Fs } fails {
     }
     check_folder(folder)?
     let path = "${t.dir}/$MANAGED_DIR/$folder.conf"
-    t.files.push(File { path: path.clone(), real: std.sys.Fs.resolve(path) ?? path, folder: folder.clone(), text: "", on_disk: false, blocks: parse("") })
+    t.files.push(File { path: path.clone(), real: std.sys.Fs.resolve(path) ?? path, folder: folder.clone(), text: "", on_disk: false, blocks: parse(""), gone: false })
     t.files.len() - 1
+}
+
+/// The files of `folder` and the folders in it, if sshcm may move or remove them.
+priv fn Tree.under(t: Tree, folder: str) -> Vec<u64> needs { std.sys.Fs } fails { Invalid } {
+    let out: Vec<u64> = []
+    for i in 0..t.files.len() {
+        let f = t.files[i]
+        if folder.is_empty() || (f.folder != folder && !f.folder.starts_with("$folder/")) { continue }
+        if f.path != "${t.dir}/$MANAGED_DIR/${f.folder}.conf" {
+            fail Invalid { reason: "${f.path} is outside $MANAGED_DIR, so only you can move or delete it" }
+        }
+        let kind = std.sys.Fs.stat(f.path) catch { std.sys.IoError { .. } => fail Invalid { reason: "Can't read ${f.path}" } }
+        if kind.kind is .Symlink { fail Invalid { reason: "${f.path} is a link, so only you can move or delete it" } }
+        out.push(i)
+    }
+    if out.is_empty() { fail Invalid { reason: "'$folder' is not a folder of its own" } }
+    out
+}
+
+/// Renames a folder and everything in it, in memory. Returns the files to commit.
+pub fn Tree.rename_folder(mut t: Tree, from: str, to: str) -> Vec<u64> needs { std.sys.Fs } fails { Invalid } {
+    check_folder(to)?
+    // On a Mac both names would be the same file.
+    if same_key(from, to) { fail Invalid { reason: "The new name must differ by more than upper and lower case" } }
+    let old = t.under(from)?
+    let names: Vec<str> = []
+    for i in old {
+        let name = "$to${t.files[i].folder[from.len()..t.files[i].folder.len()]}"
+        check_folder(name)?
+        if t.files.find_index({ f => same_key(f.folder, name) }) is .Some(_) { fail Invalid { reason: "$name already exists" } }
+        // The new name would be included for every host, which someone decided against.
+        if !t.reaches(t.files[i], true) { fail Invalid { reason: "${t.files[i].folder} is only included for some hosts or not at all, so only you can rename it" } }
+        names.push(name)
+    }
+    let changed = old.clone()
+    for n in 0..old.len() {
+        let path = "${t.dir}/$MANAGED_DIR/${names[n]}.conf"
+        let blocks = t.files[old[n]].blocks.clone()
+        t.files[old[n]].gone = true
+        changed.push(t.files.len())
+        t.files.push(File { path: path.clone(), real: path, folder: names[n].clone(), text: "", on_disk: false, blocks, gone: false })
+    }
+    changed
+}
+
+/// Removes a folder and everything in it, in memory. Returns the files to commit.
+pub fn Tree.delete_folder(mut t: Tree, folder: str) -> Vec<u64> needs { std.sys.Fs } fails { Invalid } {
+    let old = t.under(folder)?
+    let (always, sometimes) = ([t.reaches(f, true) for f in t.files], [t.reaches(f, false) for f in t.files])
+    for i in old { t.files[i].gone = true }
+    for i in 0..t.files.len() {
+        let f = t.files[i].clone()
+        if f.gone || !((always[i] && !t.reaches(f, true)) || (sometimes[i] && !t.reaches(f, false))) { continue }
+        for x in old { t.files[x].gone = false }
+        fail Invalid { reason: "$folder also includes ${f.path}, whose hosts would be lost. Move that Include line first" }
+    }
+    old
 }
 
 /// Finds `(file, block)` by alias.
@@ -211,9 +271,10 @@ pub fn Tree.find(t: Tree, alias: str) -> Option<(u64, u64)> {
 }
 
 /// Whether an Include names `f`. One inside a Host or Match section only applies there, so
-/// `everywhere` leaves those out.
+/// `everywhere` leaves those out. Files that are `gone` don't count.
 priv fn Tree.reaches(t: Tree, f: File, everywhere: bool) -> bool {
     for from in t.files {
+        if from.gone { continue }
         for b in from.blocks {
             if everywhere && !(b.kind is .Global) { continue }
             for l in b.lines {
@@ -233,12 +294,12 @@ priv fn Tree.reaches(t: Tree, f: File, everywhere: bool) -> bool {
 /// deliberately not included, or only for some hosts. Returns whether it had to.
 priv fn Tree.ensure_include(mut t: Tree, at: u64) -> bool {
     let f = t.files[at].clone()
-    if f.on_disk || at == 0 || t.reaches(f, true) { return false }
+    if f.on_disk || f.gone || at == 0 || t.reaches(f, true) { return false }
     let managed = "${t.dir}/$MANAGED_DIR/"
     let all = true
     for x in t.files {
         // Files not on disk yet are new folders from this same save, not left out on purpose.
-        if x.on_disk && x.path.starts_with(managed) && !t.reaches(x, true) { all = false }
+        if x.on_disk && !x.gone && x.path.starts_with(managed) && !t.reaches(x, true) { all = false }
     }
     // ssh resolves relative includes against ~/.ssh, so the usual case can stay short and portable.
     let base = if t.dir == "${t.home}/.ssh" { MANAGED_DIR.clone() } else { "${t.dir}/$MANAGED_DIR" }
@@ -276,10 +337,14 @@ pub fn backup_path(path: str, ending: str = "sshcm-bak") -> str {
 /// Writes the files at `changed` to disk, or none of them. Asks ssh to resolve `probe` with the
 /// result, and puts everything back if it refuses. After a success the previous versions are at
 /// `backup_path`, and the main config from before the first save under the ending `sshcm-orig`.
+/// Removing files that are `gone` moves the ones after them up.
 /// On failure `t` is what was last loaded, without the edits, and the caller should `load` again.
 pub fn Tree.commit(mut t: Tree, changed: Vec<u64>, probe: str) -> Saved needs { std.sys.Fs, std.sys.Process } fails { CommitError } {
     try { t.write_all(changed, probe)? } catch { e => {
-        for f in mut t.files { f.blocks = parse(f.text) }
+        for f in mut t.files {
+            f.blocks = parse(f.text)
+            f.gone = false
+        }
         let main = t.files[0].path.clone()
         t.files.retain { f => f.on_disk || f.path == main }
         fail e
@@ -289,11 +354,12 @@ pub fn Tree.commit(mut t: Tree, changed: Vec<u64>, probe: str) -> Saved needs { 
 priv fn Tree.write_all(mut t: Tree, changed: Vec<u64>, probe: str) -> Saved needs { std.sys.Fs, std.sys.Process } fails { CommitError } {
     let todo = changed.clone()
     let saved: Saved = .Plain
+    for i in changed { sync_settings(mut t.files[i].blocks) }
     for i in changed {
         if t.ensure_include(i) {
             saved = .Included
             if !todo.contains(0) { todo.push(0) }
-        } else if i != 0 && !t.reaches(t.files[i], false) {
+        } else if i != 0 && !t.files[i].gone && !t.reaches(t.files[i], false) {
             saved = .Unread
         }
     }
@@ -307,7 +373,13 @@ priv fn Tree.write_all(mut t: Tree, changed: Vec<u64>, probe: str) -> Saved need
         }
         for i in todo {
             done.push(i)
-            put(t.files[i].path, render(t.files[i].blocks))?
+            if t.files[i].gone {
+                // Until ssh has agreed, this is the only copy on disk.
+                put(backup_path(t.files[i].path), t.files[i].text)?
+                std.sys.Fs.remove(t.files[i].path)?
+            } else {
+                put(t.files[i].path, render(t.files[i].blocks))?
+            }
         }
         check_with_ssh(t.files[0].path, probe)?
         for i in todo {
@@ -334,6 +406,7 @@ priv fn Tree.write_all(mut t: Tree, changed: Vec<u64>, probe: str) -> Saved need
         t.files[i].text = render(t.files[i].blocks)
         t.files[i].on_disk = true
     }
+    t.files.retain { f => !f.gone }
     saved
 }
 

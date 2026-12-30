@@ -267,13 +267,24 @@ pub fn Block.apply(mut b: Block, d: Draft) fails { Invalid } {
 priv fn is_blank(l: Line) -> bool { l.raw.trim().is_empty() }
 
 /// Whether the block can apply to more than the names it lists.
-priv fn Block.is_broad(b: Block) -> bool {
+fn Block.is_broad(b: Block) -> bool {
     b.kind is .Match || (b.kind is .Host && (b.head.value.contains("*") || b.head.value.contains("?")))
 }
 
 /// Adds `b`, set off by blank lines. ssh takes the first value it finds, so a plain host goes
 /// before the first `Host *` or `Match`, which would otherwise override it.
 pub fn append_block(mut blocks: Vec<Block>, move b: Block) {
+    let at = blocks.len()
+    if !b.is_broad() {
+        at = blocks.find_index({ x => x.is_broad() }) ?? at
+    } else if !b.aliases().is_empty() {
+        // `Host web *.web` may override others, but not lose to entries that name no host.
+        at = blocks.find_index({ x => x.is_broad() && x.aliases().is_empty() }) ?? at
+    }
+    insert_block(mut blocks, at, move b)
+}
+
+fn insert_block(mut blocks: Vec<Block>, at: u64, move b: Block) {
     while b.lines.len() > 0 && is_blank(b.lines[b.lines.len() - 1]) { b.lines.truncate(b.lines.len() - 1) }
     b.lines.push(parse_line(""))
     if render(blocks).trim().is_empty() {
@@ -282,8 +293,6 @@ pub fn append_block(mut blocks: Vec<Block>, move b: Block) {
         blocks.push(move b)
         return
     }
-    let at = blocks.len()
-    if !b.is_broad() { at = blocks.find_index({ x => x.is_broad() }) ?? at }
     let before = at - 1
     let n = blocks[before].lines.len()
     let starts_file = before == 0 && n == 0

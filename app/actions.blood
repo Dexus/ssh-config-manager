@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+/// What the list does to hosts and folders: several at once, and only after asking when something
+/// goes away.
+namespace app
+
+/// The marked hosts, or the selected one, in file order.
+pub fn App.targets(s: App) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if s.marks.is_empty() {
+        if s.current() is .Some(r) && !(s.block(r).kind is .Global) { out.push(r) }
+        return out
+    }
+    for f in 0..s.tree.files.len() {
+        for b in 0..s.tree.files[f].blocks.len() {
+            if s.marks.contains(Row { file: f, block: b }) { out.push(Row { file: f, block: b }) }
+        }
+    }
+    out
+}
+
+pub fn App.toggle_mark(mut s: App) {
+    let .Some(r) = s.current() else { return }
+    if s.block(r).kind is .Global { return }
+    if s.marks.contains(r) { s.marks.retain { m => m != r } } else { s.marks.push(r) }
+    if s.sel + 1 < s.rows.len() { s.sel += 1 }
+}
+
+/// Takes `rows` out of their files, last first so the other places stay valid. Returns them in
+/// file order.
+priv fn App.take_out(mut s: App, rows: Vec<Row>, keep_lead: bool, mut changed: Vec<u64>) -> Vec<sshconf.Block> {
+    let out: Vec<sshconf.Block> = []
+    for n in 0..rows.len() {
+        let r = rows[rows.len() - 1 - n]
+        out.push(sshconf.remove_block(mut s.tree.files[r.file].blocks, r.block, keep_lead))
+        if !changed.contains(r.file) { changed.push(r.file) }
+    }
+    out.reverse()
+    out
+}
+
+pub fn App.move_to(mut s: App, folder: str) needs { std.sys.Fs, std.sys.Process } {
+    let to = try { s.tree.folder(folder)? } catch { sshconf.Invalid { reason } => return s.complain(reason) }
+    let rows = s.targets()
+    rows.retain { r => r.file != to }
+    if rows.is_empty() { return s.say("Already there") }
+    let changed: Vec<u64> = [to]
+    let moved = s.take_out(rows, false, mut changed)
+    let alias = moved[0].aliases().get(0) ?? "localhost"
+    for b in moved { sshconf.append_block(mut s.tree.files[to].blocks, b.clone()) }
+    if !s.commit(changed, alias) { return }
+    if rows.len() > 1 && !s.failed { s.say("Moved ${rows.len()} hosts") }
+    s.select(alias)
+}
+
+/// Selects the host called `alias` if it is on show.
+pub fn App.select(mut s: App, alias: str) {
+    for i in 0..s.rows.len() {
+        if s.block(s.rows[i]).aliases().contains(alias) { s.sel = i }
+    }
+}
+
+/// Adds the tags in `typed` to every target; `-old` takes one away.
+pub fn App.change_tags(mut s: App, typed: str) needs { std.sys.Fs, std.sys.Process } {
+    let rows = s.targets()
+    let changed: Vec<u64> = []
+    for r in rows {
+        let b = s.block(r)
+        let tags = sshconf.split_tags(b.meta("tags"))
+        for t in sshconf.split_tags(typed) {
+            if t.starts_with("-") {
+                let old = t[1..t.len()].clone()
+                tags.retain { x => x != old }
+            } else if !tags.contains(t) { tags.push(t.clone()) }
+        }
+        let d = b.draft()
+        d.tags = std.text.join(tags, ", ")
+        try { b.apply(d)? } catch { sshconf.Invalid { reason } => return s.complain(reason) }
+        s.tree.files[r.file].blocks[r.block] = move b
+        if !changed.contains(r.file) { changed.push(r.file) }
+    }
+    if changed.is_empty() || !s.commit(changed, "localhost") { return }
+    if !s.failed { s.say("Changed the tags of ${rows.len()} ${if rows.len() == 1 { "host" } else { "hosts" }}") }
+}
+
+// ---- questions
+
+pub fn App.ask(mut s: App, act: Act, title: str, lines: Vec<str>) {
+    s.question = Question { act, title: title.clone(), lines: lines.clone() }
+    s.screen = .Ask
+}
+
+pub fn App.ask_delete(mut s: App) {
+    let rows = s.targets()
+    if rows.is_empty() { return }
+    if s.tunnel_among(rows) is .Some(a) { return s.complain("Stop the tunnel to $a first, with t") }
+    if rows.len() == 1 {
+        return s.ask(.Hosts, "Delete this host?", [title_of(s.block(rows[0])), "from ${s.config_path(s.tree.files[rows[0].file].path)}", KEPT.clone()])
+    }
+    s.ask(.Hosts, "Delete ${rows.len()} hosts?", [s.names_of(rows), KEPT.clone()])
+}
+
+/// The names of `rows`, but only so many that the question around them stays on screen.
+priv fn App.names_of(s: App, rows: Vec<Row>) -> str {
+    let names = [title_of(s.block(r)) for r in rows]
+    if names.len() <= 15 { return std.text.join(names, ", ") }
+    "${std.text.join(names.slice(0, 15), ", ")} and ${names.len() - 15} more"
+}
+
+const KEPT: str = "The previous version stays beside it as a hidden .sshcm-bak file"
+
+fn App.tunnel_among(s: App, rows: Vec<Row>) -> Option<str> {
+    for r in rows {
+        for a in s.block(r).aliases() { if s.tunnels.contains(a) { return .Some(a.clone()) } }
+    }
+    .None
+}
+
+pub fn App.answer(mut s: App) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    s.screen = .List
+    match s.question.act {
+        .Hosts => {
+            let rows = s.targets()
+            if rows.is_empty() { return .Redraw }
+            let name = if rows.len() == 1 { title_of(s.block(rows[0])) } else { "${rows.len()} hosts" }
+            let changed: Vec<u64> = []
+            let _ = s.take_out(rows, true, mut changed)
+            if s.commit(changed, "localhost") { s.say("Deleted $name") }
+        },
+        .Folder => {
+            let .Some(name) = s.folder_name() else { return .Redraw }
+            let files = try { s.tree.delete_folder(name)? } catch { sshconf.Invalid { reason } => {
+                s.complain(reason)
+                return .Redraw
+            } }
+            if s.commit(files, "localhost") { s.say("Deleted the folder $name") }
+        },
+        .PutKey => {
+            let alias = s.alias()
+            s.leave = .Some(.Run { argv: s.put_key_argv(alias), good: "$alias has your key", bad: "Couldn't put the key on $alias", strict: true })
+            return .Quit
+        },
+        .ForgetKey => s.forget_key(s.alias()),
+    }
+    .Redraw
+}
+
+/// The first plain name of the selected entry, or `""`.
+pub fn App.alias(s: App) -> str {
+    let .Some(r) = s.current() else { return "" }
+    s.block(r).aliases().get(0) ?? ""
+}
+
+// ---- folders
+
+/// The selected folder's name, unless it is one of the fixed rows.
+pub fn App.folder_name(s: App) -> Option<str> {
+    match s.folders[s.folder].folder { .Named(name) => .Some(name.clone()), _ => .None }
+}
+
+pub fn App.ask_delete_folder(mut s: App) {
+    let .Some(name) = s.folder_name() else { return s.complain("Only folders of your own can be deleted") }
+    let rows: Vec<Row> = []
+    let more = false
+    for f in 0..s.tree.files.len() {
+        if !in_folder(.Named(name.clone()), s.tree.files[f].folder) { continue }
+        for b in 0..s.tree.files[f].blocks.len() {
+            let block = s.tree.files[f].blocks[b]
+            if block.kind is .Host { rows.push(Row { file: f, block: b }) } else if block.has_options() { more = true }
+        }
+    }
+    if s.tunnel_among(rows) is .Some(a) { return s.complain("Stop the tunnel to $a first, with t") }
+    let what = if rows.is_empty() { "It holds no hosts." } else { "Its ${rows.len()} ${if rows.len() == 1 { "host goes" } else { "hosts go" }} with it: ${s.names_of(rows)}" }
+    let lines: Vec<str> = [what]
+    if more { lines.push("So do options and settings in it that belong to no single host.") }
+    lines.push("The previous version stays as a hidden .sshcm-bak file")
+    s.ask(.Folder, "Delete the folder $name?", lines)
+}
+
+pub fn App.rename_folder(mut s: App, to: str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(from) = s.folder_name() else { return }
+    if to == from {
+        s.screen = .List
+        return
+    }
+    let files = try { s.tree.rename_folder(from, to)? } catch { sshconf.Invalid { reason } => return s.complain(reason) }
+    if !s.commit(files, "localhost") { return }
+    s.screen = .List
+    s.show_folder(to)
+    if !s.failed { s.say("Renamed $from to $to") }
+}
+
+pub fn App.show_folder(mut s: App, name: str) {
+    for i in 0..s.folders.len() {
+        if s.folders[i].folder == .Named(name.clone()) { s.folder = i }
+    }
+    s.on_folders = true
+    s.sel = 0
+    s.filter()
+}
+
+/// The selected folder's settings as saved, and the file they are or would be in.
+priv fn App.settings_of(s: App, folder: str) -> (Option<sshconf.Block>, Vec<sshconf.Block>) {
+    for f in s.tree.files {
+        if f.folder != folder { continue }
+        let at = sshconf.settings_at(f.blocks)
+        return (if at is .Some(i) { .Some(f.blocks[i].clone()) } else { .None }, f.blocks.clone())
+    }
+    (.None, [])
+}
+
+/// Opens the form for what every host in the selected folder shares.
+pub fn App.open_settings(mut s: App) {
+    let .Some(name) = s.folder_name() else {
+        return s.complain("Pick one of your folders. For every host, edit or add the entry Host *")
+    }
+    let (original, blocks) = s.settings_of(name)
+    s.form = Form { folder: name.clone(), settings: true, original, draft: sshconf.settings_draft(blocks), ..no_form() }
+    s.screen = .Form
+}
+
+pub fn App.save_settings(mut s: App) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let folder = s.form.folder.clone()
+    // The draft refers to lines of the section as it was.
+    if s.settings_of(folder).0 != s.form.original {
+        s.complain("These settings changed on disk since you opened them. Esc twice, then edit them again")
+        return false
+    }
+    try {
+        let at = s.tree.folder(folder)?
+        sshconf.set_settings(mut s.tree.files[at].blocks, s.form.draft)?
+        if !s.commit([at], "localhost") { return false }
+    } catch {
+        sshconf.Invalid { reason } => {
+            s.complain(reason)
+            return false
+        },
+    }
+    s.screen = .List
+    if s.failed { return true }
+    s.say("Saved for every host in $folder")
+    s.check_settings(folder)
+    true
+}
+
+/// Says so when saved settings don't reach the hosts in `folder`.
+priv fn App.check_settings(mut s: App, folder: str) needs { std.sys.Process } {
+    let (saved, blocks) = s.settings_of(folder)
+    let .Some(left) = saved else { return s.say("$folder shares no settings now") }
+    for b in blocks {
+        let .Some(alias) = b.aliases().get_cloned(0) else { continue }
+        // What the host sets itself is meant to win. One host per option is enough to ask about.
+        let here = left.clone()
+        here.lines.retain { l => !l.name.is_empty() && b.get(l.name).is_empty() }
+        if here.lines.is_empty() { continue }
+        let lost = s.overridden(alias, here, s.facts_for(alias))
+        if !lost.is_empty() { return s.complain("Saved, but ${lost[0].name} has no effect on $alias: ssh uses ${lost[0].value} ${lost[0].from}") }
+        left.lines.retain { l => !l.name.is_empty() && !b.get(l.name).is_empty() }
+        if left.lines.is_empty() { break }
+    }
+    let patterns = [b.head.value.clone() for b in blocks if b.kind is .Host && b.head.value != "*" && (b.head.value.contains("*") || b.head.value.contains("?"))]
+    if !patterns.is_empty() { s.complain("Saved, but only for hosts with a name of their own, not for the patterns in ${patterns[0]}") }
+}
+
+/// Settings name their hosts, so hosts added by hand miss them until the next save.
+pub fn App.warn_outdated(mut s: App) {
+    for f in s.tree.files {
+        if sshconf.settings_outdated(f.blocks) {
+            return s.complain("The settings of ${f.folder} don't cover its hosts since a change by hand. Open them with e and save")
+        }
+    }
+}
+
+pub const HELP: [str; 29] = [
+    "Hosts",
+    "  enter    connect",
+    "  /        search; tab keeps the filter, esc clears it",
+    "  space    mark; m, # and d then take all marked hosts",
+    "  n  e  c  new, edit, copy",
+    "  m        move to a folder",
+    "  #        change tags: prod -old adds prod and takes old away",
+    "  d        delete",
+    "  t        start or stop the host's forwards in the background",
+    "  s        sftp",
+    "  p        put your public key on the server",
+    "  x        forget the server's host key, after a reinstall",
+    "  i        what ssh makes of the host",
+    "  o        open the file in your editor",
+    "",
+    "Folders (tab or left and right switch sides)",
+    "  f        new folder; a/b/c makes three",
+    "  e        settings for every host in the folder",
+    "  m        rename, or move with a name like other/name",
+    "  d        delete",
+    "",
+    "Form",
+    "  enter    change; steps through fixed choices",
+    "  /        find an option by name or by what it does",
+    "  t        type the value",
+    "  x        clear",
+    "  s        save",
+    "",
+    "r reads the files again, q quits.",
+]

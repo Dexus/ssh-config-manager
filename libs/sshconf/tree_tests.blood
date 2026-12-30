@@ -168,7 +168,14 @@ test "a host that refuses connections can be saved, but not with a mistake after
         let dir = std.sys.Fs.resolve(tmp.path())?
         let t = load(dir, dir)?
         t.files[0].blocks = parse("Host old\n  RefuseConnection \"moved to new\"\n")
-        let _ = t.commit([0], "old")?
+        try { let _ = t.commit([0], "old")? } catch {
+            // An ssh from before the option existed has nothing to test here.
+            sshconf.CommitError.Rejected { reason } => {
+                assert reason.contains("Bad configuration option: refuseconnection")
+                return
+            },
+            e => fail e,
+        }
         t.files[0].blocks = parse("Host old\n  RefuseConnection \"moved to new\"\n  Port lots\n")
         assert (try t.commit([0], "old")) is .Err(.Rejected { .. })
         t.files[0].blocks = parse("Host old\n  RefuseConnection\n")

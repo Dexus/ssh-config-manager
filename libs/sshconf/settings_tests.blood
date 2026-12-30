@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+namespace sshconf
+
+priv fn with(name: str, value: str) -> Draft {
+    let d = settings_draft(parse(""))
+    d.opts.push(Opt { name: name.clone(), value: value.clone(), line: .None })
+    d
+}
+
+test "settings sit between the hosts and Host *, follow the hosts, and go when empty" {
+    let b = parse("Host a\n  User own\n\nHost b\n\nHost *\n  User star\n")
+    set_settings(mut b, with("User", "shared"))?
+    sync_settings(mut b)
+    let text = render(b)
+    assert text.ends_with("Match originalhost a,b\n    User shared\n\nHost *\n  User star\n")
+    append_block(mut b, parse("Host c")[1].clone())
+    sync_settings(mut b)
+    assert render(b).contains("Match originalhost a,b,c\n")
+    let d = settings_draft(b)
+    assert d.opts.len() == 1
+    d.opts[0].value = ""
+    set_settings(mut b, d)?
+    assert settings_at(b) is .None && !render(b).contains("Settings for") && render(b).contains("Host c")
+    // A folder without hosts keeps its settings for later, matching nobody.
+    let none = parse("")
+    set_settings(mut none, with("User", "shared"))?
+    sync_settings(mut none)
+    assert render(none).contains("Match originalhost !*\n")
+}
+
+test "a jump host inside the folder does not jump through itself" {
+    let b = parse("Host gate\n  User x\nHost inner\nHost web\nHost own\n  ProxyJump other\n")
+    set_settings(mut b, with("ProxyJump", "root@gate:2222,inner"))?
+    sync_settings(mut b)
+    sync_settings(mut b)
+    assert b[1].get("proxyjump") == "none" && b[2].get("proxyjump") == "root@gate:2222"
+    assert b[3].get("proxyjump").is_empty() && b[4].get("proxyjump") == "other"
+    assert jump_name("a@[::1]:22") == "::1" && jump_name("gate") == "gate"
+}
+
+test "ssh applies the settings, and folders can be renamed and deleted" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", "Host *\n  User star\n")?
+        let t = load(dir, dir)?
+        let a = t.folder("a")?
+        t.files[a].blocks = parse("Host one\n  Port 7\nHost two\n  User own\n")
+        set_settings(mut t.files[a].blocks, with("User", "shared"))?
+        let ab = t.folder("a/b")?
+        t.files[ab].blocks = parse("Host three\n")
+        let _ = t.commit([a, ab], "one")?
+        assert user_of(dir, "one")? == "shared" && user_of(dir, "two")? == "own" && user_of(dir, "three")? == "star"
+
+        for bad in ["A", "a b", "x/y/z"] { assert (try t.rename_folder("a", bad)) is .Err(_) }
+        let moved = t.rename_folder("a", "new/x")?
+        let _ = t.commit(moved, "one")?
+        assert !std.sys.Fs.exists("$dir/config.d/a.conf")? && !std.sys.Fs.exists("$dir/config.d/a/b.conf")?
+        assert user_of(dir, "one")? == "shared"
+        assert load(dir, dir)?.files.len() == 3 && t.files.len() == 3
+        assert std.sys.Fs.read_text("$dir/config.d/new/x/b.conf")? == "Host three\n"
+
+        // A refused commit leaves the folder where it was.
+        let del = t.delete_folder("new/x")?
+        t.files[0].blocks = parse("Host *\n  Port lots\n")
+        del.push(0)
+        assert (try t.commit(del, "one")) is .Err(.Rejected { .. })
+        assert user_of(dir, "one")? == "shared" && t.files.len() == 3
+        let _ = t.commit(t.delete_folder("new/x")?, "localhost")?
+        assert load(dir, dir)?.files.len() == 1
+        assert std.sys.Fs.read_text(backup_path("$dir/config.d/new/x.conf"))?.contains("Host one")
+    }
+}
+
+priv fn user_of(dir: str, alias: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ssh")
+    cmd.args = ["-G", "-F", "$dir/config", "--", alias.clone()]
+    for l in std.sys.Process.run(cmd)?.stdout.lines() {
+        if l.starts_with("user ") { return l[5..l.len()].clone() }
+    }
+    ""
+}
+
+test "a folder that is conditional or a link is left alone" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/config.d")?
+        std.sys.write_text("$dir/config", "Include $dir/config.d/l.conf\nMatch host x\n  Include $dir/config.d/vpn.conf\n")?
+        std.sys.write_text("$dir/config.d/vpn.conf", "Host v\n")?
+        std.sys.write_text("$dir/dot", "Host l\n")?
+        std.sys.Fs.symlink("$dir/dot", "$dir/config.d/l.conf")?
+        let t = load(dir, dir)?
+        assert (try t.rename_folder("vpn", "other")) is .Err(_) && (try t.rename_folder("l", "other")) is .Err(_)
+        assert (try t.delete_folder("l")) is .Err(_) && (try t.delete_folder("")) is .Err(_)
+        assert t.files.len() == 3 && t.files.find_index({ f => f.gone }) is .None
+    }
+}
+
+test "names in rarer jump host forms, and routes that go with the old jump host" {
+    assert jump_name("me@corp@gate") == "gate" && jump_name("ssh://me@gate:22") == "gate" && jump_name("[::1]:22") == "::1"
+    let blocks = parse("Host gate\n\nHost mid\n\nHost own\n    ProxyJump other\n")
+    let before = render(blocks)
+    set_settings(mut blocks, with("ProxyJump", "gate,mid"))?
+    sync_settings(mut blocks)
+    assert blocks[1].get("proxyjump") == "none" && blocks[2].get("proxyjump") == "gate"
+    assert !settings_outdated(blocks)
+    let d = settings_draft(blocks)
+    d.opts[0].value = "corp"
+    set_settings(mut blocks, d)?
+    sync_settings(mut blocks)
+    assert blocks[1].get("proxyjump").is_empty() && blocks[2].get("proxyjump").is_empty() && blocks[3].get("proxyjump") == "other"
+    d = settings_draft(blocks)
+    d.opts[0].value = ""
+    set_settings(mut blocks, d)?
+    assert render(blocks).trim() == before.trim()
+}
+
+test "a name beside a pattern goes before the settings, and new hosts before both" {
+    let blocks = parse("Host one\n")
+    set_settings(mut blocks, with("User", "shared"))?
+    append_block(mut blocks, parse("Host web *.web\n  User own\n")[1].clone())
+    append_block(mut blocks, parse("Host two\n")[1].clone())
+    sync_settings(mut blocks)
+    assert [b.head.value.clone() for b in blocks] == ["", "one", "two", "web *.web", "originalhost one,two,web"]
+}
+
+test "a folder that brings in another one can't be deleted, and a copy exists before the check" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/config.d")?
+        std.sys.write_text("$dir/config", "Include $dir/config.d/index.conf\nMatch exec \"ls -A $dir/config.d > $dir/seen\"\n  Port 22\n")?
+        std.sys.write_text("$dir/config.d/index.conf", "Host idx\n\nMatch all\n  Include $dir/config.d/acme.conf\n")?
+        std.sys.write_text("$dir/config.d/acme.conf", "Host web\n")?
+        let t = load(dir, dir)?
+        assert (try t.delete_folder("index")) is .Err(_) && t.files.find_index({ f => f.gone }) is .None
+        let _ = t.commit(t.delete_folder("acme")?, "localhost")?
+        assert std.sys.Fs.read_text("$dir/seen")?.contains(".acme.conf.sshcm-bak")
+    }
+}

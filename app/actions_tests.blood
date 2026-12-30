@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT
+namespace app
+
+/// An app on `config` in a directory of its own, and that directory.
+priv fn start(tmp: std.r#test.TempDir, config: str) -> App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.sys.Fs.resolve(tmp.path())?
+    std.sys.write_text("$dir/config", config)?
+    App.new(sshconf.load(dir, dir)?, [], "")
+}
+
+priv fn text_of(s: App, file: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${s.tree.dir}/$file") ?? "(none)" }
+
+test "the form shows what ssh uses, and a value without effect is called out" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "User everyone\n\nHost web\n    User root\n    Compression yes\n\nHost *\n    ConnectTimeout 9\n")?
+        press(mut s, terminal.KEY_DOWN)
+        assert s.alias() == "web"
+        press(mut s, 'e')
+        let shown = screen(mut s, 120, 40)
+        assert shown.contains("22  (default)") && shown.contains("9  (from Host *)")
+        assert shown.contains("root  (no effect, ssh uses everyone from the top of")
+        // yes is what ssh uses, however it spells that.
+        go_to(mut s, "compression")
+        assert s.form.instead(s.form.fields()[s.form.sel]).is_empty()
+        go_to(mut s, "connecttimeout")
+        fill(mut s, "5")
+        press(mut s, 's')
+        assert s.screen is .List && s.failed && s.status.contains("User has no effect: ssh uses everyone")
+        assert text_of(s, "config").contains("    ConnectTimeout 5\n")
+    }
+}
+
+test "marked hosts move, change tags and go together" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "Host a\n    # tags: old, keep\n\nHost b\n\nHost c\n\nHost d\n")?
+        press(mut s, ' ')
+        press(mut s, terminal.KEY_DOWN)
+        press(mut s, ' ')
+        assert s.marks.len() == 2 && screen(mut s, 100, 24).contains("2 marked")
+        press(mut s, '#')
+        type_text(mut s, "prod -old")
+        press(mut s, terminal.KEY_ENTER)
+        assert !s.failed && s.status == "Changed the tags of 2 hosts"
+        assert text_of(s, "config") == "Host a\n    # tags: keep, prod\n\nHost b\n\nHost c\n    # tags: prod\n\nHost d\n"
+
+        s.sel = 0
+        press(mut s, ' ')
+        press(mut s, terminal.KEY_DOWN)
+        press(mut s, ' ')
+        press(mut s, 'm')
+        type_text(mut s, "work")
+        press(mut s, terminal.KEY_ENTER)
+        assert !s.failed && s.screen is .List && s.marks.is_empty()
+        assert text_of(s, "config.d/work.conf") == "Host a\n    # tags: keep, prod\n\nHost c\n    # tags: prod\n"
+        assert text_of(s, "config").ends_with("Host b\n\nHost d\n")
+
+        // Esc drops the marks first.
+        s.sel = 0
+        press(mut s, ' ')
+        press(mut s, terminal.KEY_ESCAPE)
+        assert s.marks.is_empty()
+        for r in s.rows { s.marks.push(r) }
+        press(mut s, 'd')
+        assert screen(mut s, 100, 24).contains("Delete 4 hosts?")
+        press(mut s, 'n')
+        assert s.rows.len() == 4
+        press(mut s, 'd')
+        press(mut s, 'y')
+        assert !s.failed && s.rows.is_empty()
+    }
+}
+
+test "a folder gets shared settings, a new name, and goes, from its side of the screen" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "Host a\n\nHost b\n    User own\n")?
+        for r in s.rows { s.marks.push(r) }
+        press(mut s, 'm')
+        type_text(mut s, "acme")
+        press(mut s, terminal.KEY_ENTER)
+        // The fixed rows are no folders.
+        press(mut s, terminal.KEY_TAB)
+        let keys: Vec<u32> = ['e', 'd', 'm']
+        for k in keys {
+            press(mut s, k)
+            assert s.failed && s.screen is .List
+        }
+        press(mut s, terminal.KEY_END)
+        press(mut s, 'e')
+        assert screen(mut s, 100, 30).contains("Settings for every host in acme") && !(s.form.fields()[0] is .Folder)
+        go_to(mut s, "login name")
+        fill(mut s, "shared")
+        press(mut s, 's')
+        assert !s.failed && s.screen is .List && s.rows.len() == 2
+        assert fact(s.facts_for("a"), "user") == "shared" && fact(s.facts_for("b"), "user") == "own"
+        assert screen(mut s, 130, 30).contains("Every host in acme")
+        // The form of a host says where the value comes from.
+        s.on_folders = false
+        press(mut s, 'e')
+        assert screen(mut s, 120, 40).contains("shared  (from the folder's settings)")
+        press(mut s, terminal.KEY_ESCAPE)
+
+        press(mut s, terminal.KEY_TAB)
+        press(mut s, 'm')
+        for _ in 0..4 { press(mut s, terminal.KEY_BACKSPACE) }
+        type_text(mut s, "customers/acme")
+        press(mut s, terminal.KEY_ENTER)
+        assert !s.failed && s.folder_name() == .Some("customers/acme") && s.rows.len() == 2
+        assert text_of(s, "config.d/acme.conf") == "(none)" && fact(s.facts_for("a"), "user") == "shared"
+
+        press(mut s, 'd')
+        assert screen(mut s, 100, 30).contains("Its 2 hosts go with it: a, b")
+        press(mut s, 'y')
+        assert !s.failed && s.tree.files.len() == 1 && s.folders.len() == 2
+    }
+}
+
+test "the host used last comes first, also after a restart" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "Host a\nHost b\nHost c\n")?
+        press(mut s, terminal.KEY_END)
+        press(mut s, terminal.KEY_ENTER)
+        assert s.leave is .Some(.Run { argv, .. }) && argv[0] == "ssh" && argv[argv.len() - 1] == "c"
+        assert s.sel == 0 && s.alias() == "c"
+        s.sel = 2
+        press(mut s, 's')
+        assert s.leave is .Some(.Run { argv, .. }) && argv[0] == "sftp" && s.alias() == "b"
+        let again = App.new(sshconf.load(s.tree.dir, s.tree.home)?, [], "")
+        again.load_recent()
+        again.filter()
+        assert [title_of(again.block(r)) for r in again.rows] == ["b", "c", "a"]
+    }
+}
+
+test "tunnels need a forward, and keys are only touched after a question" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let s = start(tmp, "Host a\n    HostName a.example\n    Port 2222\n    IdentityFile $dir/k\n    UserKnownHostsFile $dir/known\n")?
+        press(mut s, 't')
+        assert s.failed && s.status.contains("forwards no port yet") && s.leave is .None
+        press(mut s, 'p')
+        assert s.failed && s.status.contains("no public key") && s.screen is .List
+        std.sys.write_text("$dir/k.pub", "ssh-ed25519 AAAA me\n")?
+        press(mut s, 'p')
+        assert s.screen is .Ask && s.leave is .None
+        press(mut s, 'y')
+        // Without the private half ssh-copy-id can't test the key first.
+        assert s.leave is .Some(.Run { argv, .. }) && argv.contains("-f") && argv.contains("$dir/k.pub")
+
+        press(mut s, 'x')
+        assert s.failed && s.status == "No host key stored for [a.example]:2222"
+        // GitHub's published key, under two names.
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+        std.sys.write_text("$dir/known", "[a.example]:2222 $key\nother $key\n")?
+        press(mut s, 'x')
+        assert s.screen is .Ask && screen(mut s, 100, 30).contains("SHA256:+DiY3wvvV6TuJJhbpZisF")
+        press(mut s, 'n')
+        assert text_of(s, "known").contains("a.example")
+        press(mut s, 'x')
+        press(mut s, 'y')
+        assert !s.failed && text_of(s, "known") == "other $key\n"
+    }
+}
+
+/// Opens the settings of the folder `name`.
+priv fn open_folder(mut s: App, name: str) needs { std.sys.Fs, std.sys.Process } {
+    s.show_folder(name)
+    press(mut s, 'e')
+}
+
+priv fn put_file(s: App, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${s.tree.dir}/config.d")?
+    std.sys.write_text("${s.tree.dir}/$file", text)?
+}
+
+test "folder settings never overwrite an edit made meanwhile, and follow hosts added by hand" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "")?
+        std.sys.write_text("${s.tree.dir}/config", "Include ${s.tree.dir}/config.d/*.conf\n")?
+        put_file(s, "config.d/acme.conf", "Host one\n\nHost web *.web\n    User own\n")?
+        s.reload("")
+        open_folder(mut s, "acme")
+        go_to(mut s, "login name")
+        fill(mut s, "shared")
+        press(mut s, 's')
+        // A host with a pattern beside its name still wins, and the pattern isn't covered.
+        assert s.failed && s.status.contains("not for the patterns in web *.web")
+        assert fact(s.facts_for("one"), "user") == "shared" && fact(s.facts_for("web"), "user") == "own"
+
+        open_folder(mut s, "acme")
+        let edited = text_of(s, "config.d/acme.conf").replace("    User shared", "    Port 2222\n    User shared")
+        put_file(s, "config.d/acme.conf", edited)?
+        for _ in 0..2 {
+            press(mut s, 's')
+            assert s.failed && s.screen is .Form && text_of(s, "config.d/acme.conf") == edited
+        }
+        s.screen = .List
+
+        put_file(s, "config.d/acme.conf", "$edited\nHost late\n    Port 1\n")?
+        press(mut s, 'r')
+        assert s.failed && s.status.contains("don't cover its hosts")
+        open_folder(mut s, "acme")
+        press(mut s, 's')
+        assert fact(s.facts_for("late"), "user") == "shared" && fact(s.facts_for("late"), "port") == "1"
+        press(mut s, 'r')
+        assert s.status == "Reloaded"
+    }
+}
+
+test "settings without effect are called out, also a jump host that a command replaces" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "")?
+        std.sys.write_text("${s.tree.dir}/config", "User everyone\nIgnoreUnknown Nonsense\nInclude ${s.tree.dir}/config.d/*.conf\n\nHost web\n    Nonsense yes\n    User root\n    ProxyCommand nc x 22\n    ProxyJump gate\n")?
+        put_file(s, "config.d/acme.conf", "Host a\n    User own\n\nHost b\n")?
+        s.reload("")
+        open_folder(mut s, "acme")
+        go_to(mut s, "login name")
+        fill(mut s, "shared")
+        press(mut s, 's')
+        assert s.failed && s.status.contains("User has no effect on b: ssh uses everyone")
+
+        let .Some(hit) = s.tree.find("web") else { return assert false }
+        let lost = s.overridden("web", s.tree.files[hit.0].blocks[hit.1], s.facts_for("web"))
+        assert lost.len() == 2 && lost[0].name == "User" && lost[1].name == "ProxyJump"
+        assert lost[1].value == "ProxyCommand nc x 22"
+    }
+}
+
+test "questions about many hosts fit the screen, and say what else goes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, std.text.join(["Host customer-server-$i\n" for i in 0..90], ""))?
+        for r in s.rows { s.marks.push(r) }
+        press(mut s, 'd')
+        let shown = screen(mut s, 80, 24)
+        assert shown.contains("Delete 90 hosts?") && shown.contains("75 more") && shown.contains(".sshcm-bak")
+        press(mut s, 'n')
+
+        std.sys.write_text("${s.tree.dir}/config", "Include ${s.tree.dir}/config.d/*.conf\n")?
+        put_file(s, "config.d/acme.conf", "Match user bob\n    Port 1\n")?
+        s.reload("")
+        s.show_folder("acme")
+        press(mut s, 'd')
+        assert screen(mut s, 80, 24).contains("So do options and settings")
+    }
+}
+
+test "forgetting a host key names the others on its line" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let s = start(tmp, "Host web1\n    UserKnownHostsFile $dir/known\n")?
+        std.sys.write_text("$dir/known", "web1,web2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")?
+        press(mut s, 'x')
+        assert s.screen is .Ask && screen(mut s, 100, 30).contains("the others in web1,web2")
+    }
+}
+
+test "a host keeps its first name while its tunnel runs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = start(tmp, "Host a b\n")?
+        s.tunnels.push("a")
+        press(mut s, 'e')
+        s.form.draft.head = "b a"
+        press(mut s, 's')
+        assert s.failed && s.status.contains("Stop the tunnel to a") && text_of(s, "config") == "Host a b\n"
+        s.form.draft.head = "a c"
+        press(mut s, 's')
+        assert !s.failed && text_of(s, "config") == "Host a c\n"
+    }
+}

@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT
+/// Settings shared by every host in a folder: one `Match originalhost a,b` section at the end of
+/// its file. A host's own options come first and win. The list of names is rewritten on every save;
+/// unlike `Tag` and `Match tagged`, this works with every ssh version.
+namespace sshconf
+
+const SETTINGS_MARK: str = "# Settings for every host in this folder. sshcm keeps the names below up to date."
+
+pub fn Block.is_settings(b: Block) -> bool { b.kind is .Match && b.lead.contains(SETTINGS_MARK) }
+
+pub fn settings_at(blocks: Vec<Block>) -> Option<u64> { blocks.find_index({ b => b.is_settings() }) }
+
+/// The settings of a folder as a draft, empty when it has none.
+pub fn settings_draft(blocks: Vec<Block>) -> Draft {
+    if settings_at(blocks) is .Some(at) { blocks[at].draft() } else { new_settings().draft() }
+}
+
+priv fn new_settings() -> Block {
+    Block { kind: .Match, lead: [SETTINGS_MARK.clone()], head: parse_line("Match originalhost !*"), lines: [parse_line("")] }
+}
+
+/// Writes `d` as the folder's settings. Without any option the section goes.
+pub fn set_settings(mut blocks: Vec<Block>, d: Draft) fails { Invalid } {
+    let at = settings_at(blocks)
+    let b = if at is .Some(i) { blocks[i].clone() } else { new_settings() }
+    let old = chain_of(b)
+    b.apply(d)?
+    // What `sync_settings` added for other jump hosts would now send these past the new ones.
+    if chain_of(b) != old {
+        for i in 0..old.len() {
+            let (hop, route) = (jump_name(old[i]), route_to(old, i))
+            for x in mut blocks {
+                if x.aliases().contains(hop) { x.lines.retain { l => !(same_key(l.name, "proxyjump") && l.value == route) } }
+            }
+        }
+    }
+    if at is .Some(i) {
+        if b.has_options() { blocks[i] = move b } else { let _ = remove_block(mut blocks, i, false) }
+        return
+    }
+    if b.has_options() { insert_block(mut blocks, place_for(blocks), move b) }
+}
+
+/// Behind the last entry that names a host, so that every host's own options win.
+priv fn place_for(blocks: Vec<Block>) -> u64 {
+    let to: u64 = 0
+    for i in 0..blocks.len() { if !blocks[i].aliases().is_empty() { to = i + 1 } }
+    if to > 0 { to } else { blocks.find_index({ x => x.is_broad() }) ?? blocks.len() }
+}
+
+/// Makes the settings name exactly the hosts in the file and stand behind them, and keeps jump
+/// hosts that are in the folder themselves from jumping through themselves, which ssh refuses.
+pub fn sync_settings(mut blocks: Vec<Block>) {
+    let .Some(at) = settings_at(blocks) else { return }
+    if place_for(blocks) > at + 1 {
+        // Someone added a host below it.
+        let b = remove_block(mut blocks, at, false)
+        at = place_for(blocks)
+        insert_block(mut blocks, at, move b)
+    }
+    let names: Vec<str> = []
+    for b in blocks {
+        for a in b.aliases() { if !a.contains(" ") && !a.contains(",") { names.push(a.clone()) } }
+    }
+    // A pattern list with only a negation matches nothing.
+    let head = "originalhost ${if names.is_empty() { "!*" } else { std.text.join(names, ",") }}"
+    if blocks[at].head.value != head { blocks[at].head = parse_line("Match $head") }
+
+    let chain = chain_of(blocks[at])
+    for i in 0..chain.len() {
+        let hop = jump_name(chain[i])
+        for b in mut blocks {
+            if !b.aliases().contains(hop) || !b.get("proxyjump").is_empty() { continue }
+            let d = b.draft()
+            d.opts.push(Opt { name: "ProxyJump", value: route_to(chain, i), line: .None })
+            // The name and value are ours and valid.
+            b.apply(d) ?? ()
+        }
+    }
+}
+
+/// Whether the next save would change the settings, because someone edited the file by hand.
+pub fn settings_outdated(blocks: Vec<Block>) -> bool {
+    let next = blocks.clone()
+    sync_settings(mut next)
+    render(next) != render(blocks)
+}
+
+priv fn chain_of(b: Block) -> Vec<str> { [h.clone() for h in b.word("proxyjump").split(",") if !h.is_empty()] }
+
+/// How ssh gets to jump host `i` of `chain`: through the ones before it.
+priv fn route_to(chain: Vec<str>, i: u64) -> str { if i == 0 { "none" } else { std.text.join(chain.slice(0, i), ",") } }
+
+/// `gate` in `root@gate:2222` and `ssh://root@gate`.
+pub fn jump_name(hop: str) -> str {
+    let parts = hop.replace("ssh://", "").split("@")
+    let host = parts[parts.len() - 1].clone()
+    if host.starts_with("[") { return host[1..host.find("]") ?? host.len()].clone() }
+    host[0..host.find(":") ?? host.len()].clone()
+}

@@ -2,7 +2,10 @@
 /// sshcm: a terminal manager for the hosts in your ssh config.
 namespace app
 
-const USAGE: str = "usage: sshcm [--dir DIR] [SEARCH...]\n\nManages the hosts in ~/.ssh/config and ~/.ssh/config.d.\n  --dir DIR   use DIR/config instead of ~/.ssh/config\n  SEARCH      start with this search, e.g. sshcm '#prod'\n"
+const USAGE: str = "usage: sshcm [--dir DIR] [SEARCH...]\n       sshcm --version\n\nManages the hosts in ~/.ssh/config and ~/.ssh/config.d.\n  --dir DIR   use DIR/config instead of ~/.ssh/config\n  SEARCH      start with this search, e.g. sshcm '#prod'\n"
+
+/// The release workflow refuses a tag that differs from this.
+const VERSION: str = "0.1.0"
 
 const WATCH_NS: u64 = 1_500_000_000
 
@@ -36,41 +39,31 @@ priv fn run_here(argv: Vec<str>) -> std.sys.Exit needs { std.sys.Process, std.sy
     )?
 }
 
-priv fn leave_for(mut s: App, to: Leave, custom: bool) needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    let argv: Vec<str> = []
+priv fn leave_for(mut s: App, to: Leave) needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     match to {
-        .Ssh { alias } => {
-            argv.push("ssh")
-            if custom {
-                argv.push("-F")
-                argv.push(s.tree.files[0].path.clone())
+        .Run { argv, good, bad, strict } => {
+            let end = run_here(argv) catch { std.sys.IoError { .. } => return s.complain("Couldn't start ${argv[0]}") }
+            let failed = end == .Code(255) || (strict && end != .Code(0))
+            if failed {
+                // Its message would vanish behind the next screen.
+                std.sys.Stdio.eprintln("\n$bad. Press Enter to go back.")
+                let _ = std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0
             }
-            argv.push("--")
-            argv.push(alias.clone())
+            s.scan_tunnels()
+            if failed { s.complain(bad) } else { s.say(good) }
         },
         .Edit { path, line } => {
             let editor = std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? "vi"
             // EDITOR may carry arguments, like "code --wait".
-            argv = [w.clone() for w in editor.split(" ") if !w.is_empty()]
+            let argv = [w.clone() for w in editor.split(" ") if !w.is_empty()]
             if argv.is_empty() { argv.push("vi") }
             let name = argv[0].split("/")
             let takes_line: Vec<str> = ["vi", "vim", "nvim", "nano", "emacs"]
             if takes_line.contains(name[name.len() - 1]) { argv.push("+$line") }
             argv.push(path.clone())
+            let _ = run_here(argv) catch { std.sys.IoError { .. } => return s.complain("Couldn't start ${argv[0]}") }
+            s.reload("Reloaded")
         },
-    }
-    let end = run_here(argv) catch { std.sys.IoError { .. } => return s.complain("Couldn't start ${argv[0]}") }
-    if to is .Ssh { alias } {
-        // 255 is ssh's own failure; its message would vanish behind the next screen.
-        if end == .Code(255) {
-            std.sys.Stdio.eprintln("\nssh couldn't stay connected to $alias. Press Enter to go back.")
-            let _ = std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0
-            s.complain("ssh to $alias failed")
-        } else {
-            s.say("Back from $alias")
-        }
-    } else {
-        s.reload("Reloaded")
     }
 }
 
@@ -82,7 +75,6 @@ pub fn main() -> u8 {
             return 1
         }
         let dir = "$home/.ssh"
-        let custom = false
         let query: Vec<str> = []
         let args = std.os.args()
         let i: u64 = 0
@@ -91,9 +83,12 @@ pub fn main() -> u8 {
                 std.sys.Stdio.write_out(USAGE) ?? ()
                 return 0
             }
+            if args[i] == "--version" {
+                std.sys.Stdio.write_out("sshcm $VERSION\n") ?? ()
+                return 0
+            }
             if args[i] == "--dir" && i + 1 < args.len() {
                 dir = std.sys.Fs.resolve(args[i + 1]) ?? args[i + 1].clone()
-                custom = true
                 i += 1
             } else if args[i].starts_with("--") {
                 std.sys.Stdio.eprintln(USAGE)
@@ -115,6 +110,9 @@ pub fn main() -> u8 {
             },
         }
         let s = App.new(move tree, env.clone(), std.text.join(query, " "))
+        s.load_recent()
+        s.scan_tunnels()
+        s.warn_outdated()
         while true {
             let status = session(mut s, dir, env)
             if status != 0 {
@@ -122,7 +120,7 @@ pub fn main() -> u8 {
                 return 1
             }
             let .Some(to) = std.mem.take(mut s.leave) else { return 0 }
-            leave_for(mut s, to, custom)
+            leave_for(mut s, to)
         }
         0
     }

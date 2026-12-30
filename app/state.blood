@@ -3,16 +3,28 @@
 namespace app
 
 @derive(Copy)
-pub enum Screen { List, Form, Pick, Delete, NewFolder, Text }
+pub enum Screen { List, Form, Pick, Ask, Name, Text }
 
-pub enum Leave { Ssh { alias: str }, Edit { path: str, line: u64 } }
+/// What a question on screen is about.
+@derive(Copy)
+pub enum Act { Hosts, Folder, PutKey, ForgetKey }
+
+pub struct Question { pub act: Act, pub title: str, pub lines: Vec<str> }
+
+/// What the one-line prompt asks for.
+@derive(Copy, Eq)
+pub enum Naming { NewFolder, RenameFolder, Tags }
+
+/// Why the app hands over the terminal. `strict` commands failed unless they exit 0; ssh passes on
+/// the exit code of the session, so there only 255 is a failure.
+pub enum Leave { Run { argv: Vec<str>, good: str, bad: str, strict: bool }, Edit { path: str, line: u64 } }
 
 @derive(Eq)
-pub enum Folder { All, Main, Named { name: str } }
+pub enum Folder { All, Tunnels, Main, Named { name: str } }
 
 pub struct FolderRow { pub folder: Folder, pub label: str, pub count: u64 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Row { pub file: u64, pub block: u64 }
 
 /// One row of the form. `Opt` is an option the host has and `Unset` one it lacks. A forward is two
@@ -31,6 +43,11 @@ pub struct Form {
     pub input: Option<tui.TextInputState>,
     /// While finding an option: the text so far, which narrows `fields`.
     pub find: Option<tui.TextInputState>,
+    /// The form is for a folder's shared settings, not for a host.
+    pub settings: bool,
+    /// What ssh uses for the host as saved, and which of its options have no effect.
+    pub facts: Vec<Fact>,
+    pub overridden: Vec<Fact>,
     pub dirty: bool,
     pub leaving: bool,
 }
@@ -68,8 +85,18 @@ pub struct App {
     pub screen: Screen,
     pub form: Form,
     pub picker: Picker,
-    /// The folder name being typed.
+    /// The one-line prompt.
+    pub naming: Naming,
     pub name: tui.TextInputState,
+    pub question: Question,
+    /// The public key file a question of kind `PutKey` is about.
+    pub put_key: str,
+    pub marks: Vec<Row>,
+    /// Hosts used last, newest first.
+    pub recent: Vec<str>,
+    /// Hosts whose tunnel runs.
+    pub tunnels: Vec<str>,
+    pub text_title: str,
     pub text: Vec<str>,
     pub text_at: u64,
     pub status: str,
@@ -82,7 +109,7 @@ pub struct App {
 }
 
 fn no_form() -> Form {
-    Form { path: "", original: .None, folder: "", draft: sshconf.Block.new_host().draft(), sel: 0, input: .None, find: .None, dirty: false, leaving: false }
+    Form { path: "", original: .None, folder: "", draft: sshconf.Block.new_host().draft(), sel: 0, input: .None, find: .None, settings: false, facts: [], overridden: [], dirty: false, leaving: false }
 }
 
 priv fn no_picker() -> Picker {
@@ -94,7 +121,8 @@ pub fn App.new(move tree: sshconf.Tree, move env: Vec<str>, query: str) -> App {
         tree, env, keys: sshagent.Keys { agent: .Empty, keys: [] },
         folders: [], folder: 0, on_folders: false, rows: [], sel: 0,
         search: tui.TextInputState.single_line().with_text(query.clone()), searching: false,
-        screen: .List, form: no_form(), picker: no_picker(), name: tui.TextInputState.single_line(), text: [], text_at: 0,
+        screen: .List, form: no_form(), picker: no_picker(), naming: .NewFolder, name: tui.TextInputState.single_line(),
+        question: Question { act: .Hosts, title: "", lines: [] }, put_key: "", marks: [], recent: [], tunnels: [], text_title: "", text: [], text_at: 0,
         status: "", failed: false, leave: .None, watch: .None, watched: .None,
     }
     s.refresh()
@@ -104,8 +132,10 @@ pub fn App.new(move tree: sshconf.Tree, move env: Vec<str>, query: str) -> App {
 pub fn App.say(mut s: App, text: str) { s.status = text.clone(); s.failed = false }
 pub fn App.complain(mut s: App, text: str) { s.status = text.clone(); s.failed = true }
 
-/// Rebuilds the folder list and the hosts that match folder and search.
+/// Rebuilds the folder list and the hosts that match folder and search. Drops the marks, which
+/// may point elsewhere after a change.
 pub fn App.refresh(mut s: App) {
+    s.marks.clear()
     let names: Vec<str> = []
     for f in s.tree.files {
         if f.folder.is_empty() { continue }
@@ -121,8 +151,9 @@ pub fn App.refresh(mut s: App) {
     let current = if s.folder < s.folders.len() { s.folders[s.folder].folder.clone() } else { Folder.All }
     let folders: Vec<FolderRow> = [
         FolderRow { folder: .All, label: "All hosts", count: s.count(.All) },
-        FolderRow { folder: .Main, label: "~/.ssh/config", count: s.count(.Main) },
     ]
+    if !s.tunnels.is_empty() { folders.push(FolderRow { folder: .Tunnels, label: "Tunnels", count: s.tunnels.len() }) }
+    folders.push(FolderRow { folder: .Main, label: "~/.ssh/config", count: s.count(.Main) })
     for name in names {
         let parts = name.split("/")
         let absolute = name.starts_with("/")
@@ -139,13 +170,14 @@ pub fn App.refresh(mut s: App) {
 
 pub fn in_folder(f: Folder, name: str) -> bool {
     match f {
-        .All => true,
+        .All | .Tunnels => true,
         .Main => name.is_empty(),
         .Named(want) => name == want || name.starts_with("$want/"),
     }
 }
 
 priv fn shown_block(b: sshconf.Block) -> bool {
+    if b.is_settings() { return false }
     if !(b.kind is .Global) { return true }
     for l in b.lines {
         if !l.name.is_empty() && !sshconf.same_key(l.name, "include") { return true }
@@ -170,10 +202,18 @@ pub fn App.filter(mut s: App) {
         if !in_folder(folder, s.tree.files[f].folder) { continue }
         for b in 0..s.tree.files[f].blocks.len() {
             let block = s.tree.files[f].blocks[b]
+            if folder is .Tunnels && !s.tunnels.contains(block.aliases().get(0) ?? "") { continue }
             if shown_block(block) && sshconf.matches(block, s.tree.files[f].folder, query) { rows.push(Row { file: f, block: b }) }
         }
     }
-    s.rows = move rows
+    // The hosts used last come first when everything is on show.
+    s.rows = []
+    if folder is .All {
+        for a in s.recent {
+            for r in rows { if s.block(r).aliases().contains(a) && !s.rows.contains(r) { s.rows.push(r) } }
+        }
+    }
+    for r in rows { if !s.rows.contains(r) { s.rows.push(r) } }
     if s.sel >= s.rows.len() { s.sel = if s.rows.is_empty() { 0 } else { s.rows.len() - 1 } }
 }
 
@@ -200,7 +240,7 @@ pub fn App.config_path(s: App, path: str) -> str {
 
 pub fn Form.fields(f: Form) -> Vec<Field> {
     let out: Vec<Field> = []
-    if !(f.draft.kind is .Global) {
+    if !(f.draft.kind is .Global) && !f.settings {
         out.push(.Folder)
         out.push(.Head)
         out.push(.Tags)
@@ -217,7 +257,7 @@ pub fn Form.fields(f: Form) -> Vec<Field> {
                 if f.draft.opts[i].value.is_empty() { empty = true }
             }
         }
-        if rows == 0 || (!empty && REPEATS.find_index({ r => r == KNOWN[k].name }) is .Some(_)) {
+        if rows == 0 || (!empty && is_repeated(KNOWN[k].name)) {
             out.push(.Unset(k))
             if has_target(KNOWN[k].name) { out.push(.UnsetTarget(k)) }
         }
@@ -373,19 +413,51 @@ pub fn Form.choices(f: Form, x: Field) -> Vec<str> {
     if f.known(x) is .Some(k) { sshconf.words(k.choices) } else { [] }
 }
 
-pub fn App.open_form(mut s: App, r: Row) {
+/// What ssh uses for an option the host leaves out, such as `22 (default)`.
+pub fn Form.effective(f: Form, x: Field) -> str {
+    let .Unset(k) = x else { return "" }
+    if has_target(KNOWN[k].name) || !f.option(KNOWN[k].name).is_empty() { return "" }
+    let name = sshconf.lower(KNOWN[k].name)
+    let .Some(at) = f.facts.find_index({ v => v.name == name }) else { return "" }
+    let n: u64 = 0
+    for v in f.facts { if v.name == name { n += 1 } }
+    "${f.facts[at].value}${if n > 1 { " and ${n - 1} more" } else { "" }}  (${f.facts[at].from})"
+}
+
+/// What ssh uses instead of the host's own value, or `""` when that one counts.
+pub fn Form.instead(f: Form, x: Field) -> str {
+    let .Opt(i) = x else { return "" }
+    let o = f.draft.opts[i]
+    let .Some(at) = o.line else { return "" }
+    let name = sshconf.lower(o.name)
+    for v in f.overridden {
+        // Not once the user has changed it.
+        if sshconf.same_key(v.name, name) && f.original is .Some(b) && b.lines[at].value == o.value { return "no effect, ssh uses ${v.value} ${v.from}" }
+    }
+    ""
+}
+
+pub fn App.open_form(mut s: App, r: Row) needs { std.sys.Process } {
     let b = s.block(r)
     s.form = Form {
         path: s.tree.files[r.file].path.clone(), folder: s.tree.files[r.file].folder.clone(),
-        draft: b.draft(), original: .Some(b), ..no_form()
+        draft: b.draft(), original: .Some(b.clone()), ..no_form()
+    }
+    if b.aliases().get_cloned(0) is .Some(alias) {
+        s.form.facts = s.facts_for(alias)
+        s.form.overridden = s.overridden(alias, b, s.form.facts)
     }
     s.screen = .Form
 }
 
 /// A new host in the folder on show, or a copy of `from`.
-pub fn App.new_form(mut s: App, from: Option<Row>) {
+pub fn App.new_form(mut s: App, from: Option<Row>) needs { std.sys.Process } {
     let folder = match s.folders[s.folder].folder { .Named(name) => name.clone(), _ => "" }
     s.form = Form { folder, dirty: true, sel: 1, ..no_form() }
+    // A name no host has shows what applies to all of them.
+    let nobody = "sshcm-new-host"
+    s.form.facts = s.facts_for(nobody)
+    s.form.facts.retain { f => f.value != nobody }
     if from is .Some(r) {
         let d = s.block(r).draft()
         for o in mut d.opts { o.line = .None }
@@ -436,7 +508,7 @@ pub fn App.open_picker(mut s: App, kind: PickKind) {
         .Folder | .Move => {
             for row in s.folders {
                 match row.folder {
-                    .All => (),
+                    .All | .Tunnels => (),
                     .Main => s.picker.items.push(Item { label: "~/.ssh/config", detail: "no folder", value: "" }),
                     .Named(name) => s.picker.items.push(Item { label: name.clone(), detail: "", value: name.clone() }),
                 }

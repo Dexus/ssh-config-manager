@@ -2,18 +2,18 @@
 /// Drives the app without a terminal: keys go in, the drawn screen and the files come out.
 namespace app
 
-priv fn press(mut s: App, code: u32) needs { std.sys.Fs, std.sys.Process } {
+fn press(mut s: App, code: u32) needs { std.sys.Fs, std.sys.Process } {
     let _ = s.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"")
 }
 
-priv fn type_text(mut s: App, text: str) needs { std.sys.Fs, std.sys.Process } {
+fn type_text(mut s: App, text: str) needs { std.sys.Fs, std.sys.Process } {
     for c in text.chars() {
         let code: u32 = c
         press(mut s, code)
     }
 }
 
-priv fn screen(mut s: App, cols: u16, rows: u16) -> str {
+fn screen(mut s: App, cols: u16, rows: u16) -> str {
     let t = tui.TestApp.new<Msg>(cols, rows)
     t.draw { mut v => draw(mut s, mut v) }
     t.text()
@@ -126,7 +126,7 @@ test "every screen draws at any size" {
         defer std.r#test.TempDir.close(move tmp)?
         let dir = std.sys.Fs.resolve(tmp.path())?
         std.sys.write_text("$dir/config", TWO)?
-        let screens: Vec<Screen> = [.List, .Form, .Pick, .Delete, .NewFolder, .Text]
+        let screens: Vec<Screen> = [.List, .Form, .Pick, .Ask, .Name, .Text]
         for text in [TWO, ""] {
             std.sys.write_text("$dir/config", text)?
             let s = App.new(sshconf.load(dir, dir)?, [], "")
@@ -184,7 +184,7 @@ test "f makes a folder and every level above it, and n then adds a host there" {
             press(mut s, 'f')
             type_text(mut s, bad)
             press(mut s, terminal.KEY_ENTER)
-            assert s.failed && s.screen is .NewFolder
+            assert s.failed && s.screen is .Name
             press(mut s, terminal.KEY_ESCAPE)
         }
         press(mut s, 'f')
@@ -261,7 +261,7 @@ test "each option has its own row: choices step, text is typed, repeats get a se
     }
 }
 
-priv fn fill(mut s: App, text: str) needs { std.sys.Fs, std.sys.Process } {
+fn fill(mut s: App, text: str) needs { std.sys.Fs, std.sys.Process } {
     press(mut s, terminal.KEY_ENTER)
     type_text(mut s, text)
     press(mut s, terminal.KEY_ENTER)
@@ -281,7 +281,7 @@ test "a forward splits into port and target, and an untouched one stays as writt
     assert f.draft.opts[0].value.is_empty()
 }
 
-priv fn go_to(mut s: App, option: str) needs { std.sys.Fs, std.sys.Process } {
+fn go_to(mut s: App, option: str) needs { std.sys.Fs, std.sys.Process } {
     press(mut s, '/')
     type_text(mut s, option)
     press(mut s, terminal.KEY_ENTER)

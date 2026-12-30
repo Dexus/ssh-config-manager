@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: MIT
+# Checks, tests and builds sshcm on every system it supports. A tag like v0.1.0 also publishes
+# the builds as a GitHub release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Keep in step with `toolchain` in workspace.blood and the checksums below.
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: macos-arm64
+            runner: macos-15
+            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+          # Debian 12 has an older glibc than the runners, so the program starts on more systems.
+          - system: linux-x86_64
+            runner: ubuntu-24.04
+            container: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+            container: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+            blood_sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    env:
+      # Any 64-bit PC, not only those with AVX2. Apple silicon keeps Blood's default.
+      BLOOD_CPU: ${{ matrix.system == 'linux-x86_64' && 'generic' || '' }}
+    steps:
+      - name: Install what Debian lacks
+        if: matrix.container
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates clang-16 curl git lld-16 libc6-dev openssh-client
+          ln -s /usr/bin/clang-16 /usr/local/bin/clang
+          ln -s /usr/bin/ld.lld-16 /usr/local/bin/ld.lld
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          SYSTEM: ${{ matrix.system }}
+          SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          grep -q "toolchain: \"$BLOOD_VERSION\"" workspace.blood
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-$SYSTEM.tar.gz"
+          if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          echo "$SHA256  $archive" | $sum -c -
+          mkdir -p "$HOME/blood"
+          tar xzf "$archive" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check && blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          blood build app.main --release -o sshcm
+          version="$(./sshcm --version | cut -d' ' -f2)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but VERSION in app/main.blood is $version"
+            exit 1
+          fi
+          name="sshcm-$version-$SYSTEM"
+          mkdir -p "dist/$name/licenses"
+          cp sshcm README.md LICENSE "dist/$name/"
+          # The program contains Blood's runtime and standard library.
+          cp "$HOME/blood/LICENSE" "dist/$name/licenses/blood-LICENSE"
+          cp "$HOME/blood/THIRD-PARTY-NOTICES.md" "$HOME/blood/UNICODE-LICENSE.txt" "dist/$name/licenses/"
+          tar czf "dist/$name.tar.gz" -C dist "$name"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          [ "$(ls -- *.tar.gz | wc -l)" -eq 3 ]
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "sshcm ${GITHUB_REF_NAME#v}" --generate-notes -- *.tar.gz SHA256SUMS.txt

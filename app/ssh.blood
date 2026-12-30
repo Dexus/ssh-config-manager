@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT
+/// Asks ssh itself: which value it uses for an option and why, which tunnels run, which host keys
+/// it stored.
+namespace app
+
+/// One line of `ssh -G`. `from` says where the value comes from.
+pub struct Fact { pub name: str, pub value: str, pub from: str }
+
+/// What makes ssh read the config on show. Nothing for `~/.ssh`, so that `/etc/ssh` counts too.
+pub fn App.config_args(s: App) -> Vec<str> {
+    if s.tree.dir == "${s.tree.home}/.ssh" { [] } else { ["-F", s.tree.files[0].path.clone()] }
+}
+
+/// Runs a program without a terminal. `.None` when it can't start or takes over 10 seconds.
+fn quiet_run(program: str, args: Vec<str>) -> Option<(bool, str, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    .Some((out.status == .Code(0), out.stdout, out.stderr))
+}
+
+/// `ssh -G` as facts, and what it logged. Empty when ssh refuses.
+priv fn ask_ssh(args: Vec<str>, alias: str) -> (Vec<Fact>, str) needs { std.sys.Process } {
+    let all = args.clone()
+    for a in ["-G", "--", alias.clone()] { all.push(a.clone()) }
+    let .Some(out) = quiet_run("ssh", all) else { return ([], "") }
+    let facts: Vec<Fact> = []
+    if out.0 {
+        for l in out.1.lines() {
+            let at = l.find(" ") ?? l.len()
+            facts.push(Fact { name: l[0..at].clone(), value: l[at..l.len()].trim(), from: "" })
+        }
+    }
+    (facts, out.2.clone())
+}
+
+/// The first value of `name`, or `""`.
+pub fn fact(facts: Vec<Fact>, name: str) -> str {
+    for f in facts { if f.name == name { return f.value.clone() } }
+    ""
+}
+
+/// What ssh uses for `alias` and where each value comes from.
+pub fn App.facts_for(s: App, alias: str) -> Vec<Fact> needs { std.sys.Process } {
+    let args = s.config_args()
+    args.push("-v")
+    let (facts, log) = ask_ssh(args, alias)
+    let (usual, _) = ask_ssh(["-F", "/dev/null"], alias)
+    // Lines like "debug1: /home/me/.ssh/config line 3: Applying options for web".
+    let applied = [l.replace("debug1: ", "") for l in log.lines() if l.contains(": Applying options for ")]
+    for f in mut facts {
+        f.from = if usual.find_index({ u => u.name == f.name && u.value == f.value }) is .Some(_) { "default" } else { s.source_of(f, applied) }
+    }
+    // -v itself changes the log level.
+    facts.retain { f => f.name != "loglevel" && f.name != "host" }
+    facts
+}
+
+priv fn plain(value: str) -> str {
+    let v = sshconf.lower(std.text.join(sshconf.words(value), " "))
+    match v { "true" => "yes", "false" => "no", _ => v }
+}
+
+/// The first section that applies and sets this value.
+priv fn App.source_of(s: App, f: Fact, applied: Vec<str>) -> str {
+    for file in s.tree.files {
+        for i in 0..file.blocks.len() {
+            let b = file.blocks[i]
+            if b.kind is .Host {
+                let place = "${file.path} line ${line_of(file.blocks, i)}: "
+                if applied.find_index({ a => a.starts_with(place) }) is .None { continue }
+            }
+            if plain(b.get(f.name)) != plain(f.value) { continue }
+            if b.is_settings() { return "from the folder's settings" }
+            return if b.kind is .Global { "from the top of ${s.config_path(file.path)}" } else { "from ${if b.kind is .Host { "Host " } else { "" }}${title_of(b)}" }
+        }
+    }
+    "from another place"
+}
+
+/// The options of `b` that have no effect, named as written there, with what ssh uses instead.
+pub fn App.overridden(s: App, alias: str, b: sshconf.Block, facts: Vec<Fact>) -> Vec<Fact> needs { std.sys.Process } {
+    if facts.is_empty() { return [] }
+    // The options of `b` alone. ssh spells both answers the same way, so they compare. What this
+    // ssh doesn't know may be fine thanks to an IgnoreUnknown elsewhere.
+    let args: Vec<str> = ["-F", "/dev/null", "-o", "IgnoreUnknown *"]
+    let names: Vec<str> = []
+    for l in b.lines {
+        let name = sshconf.lower(l.name)
+        // Repeated options add up, a "%" may stand for something set elsewhere, and `facts` has
+        // no log level.
+        if name.is_empty() || name == "include" || name == "ignoreunknown" || name == "loglevel" || is_repeated(name) || l.value.contains("%") { continue }
+        args.push("-o")
+        args.push("${l.name} ${l.value}")
+        if names.find_index({ n => sshconf.same_key(n, name) }) is .None { names.push(l.name.clone()) }
+    }
+    if names.is_empty() { return [] }
+    let (own, _) = ask_ssh(args, alias)
+    let out: Vec<Fact> = []
+    for n in names {
+        let name = sshconf.lower(n)
+        let want = fact(own, name)
+        // ssh leaves some options out when they are off.
+        if want.is_empty() && sshconf.lower(b.get(name)) == "none" { want = "none" }
+        // ssh keeps only the first of these two, even within one entry.
+        let rival = match name { "proxyjump" => "ProxyCommand", "proxycommand" => "ProxyJump", _ => "" }
+        if want.is_empty() && !rival.is_empty() { want = b.get(name) }
+        if want.is_empty() { continue }
+        if facts.find_index({ f => f.name == name }) is .Some(at) {
+            let f = facts[at]
+            if f.value != want { out.push(Fact { name: n.clone(), value: f.value.clone(), from: f.from.clone() }) }
+        } else if want != "none" {
+            let other = fact(facts, sshconf.lower(rival))
+            let value = if other.is_empty() { "none" } else { "$rival $other" }
+            out.push(Fact { name: n.clone(), value, from: "from an earlier entry" })
+        }
+    }
+    out
+}
+
+// ---- files of our own, in ~/.ssh/.sshcm
+
+const RECENT_MAX: u64 = 20
+
+priv fn App.own_dir(s: App) -> str { "${s.tree.dir}/.sshcm" }
+
+priv fn App.make_own_dir(s: App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(s.own_dir())? { return }
+    std.sys.Fs.make_dir_all(s.tree.dir)?
+    // Only for the user: whoever can open a tunnel's socket controls the tunnel.
+    std.sys.Fs.create_dir_mode(s.own_dir(), 448)?
+}
+
+pub fn App.load_recent(mut s: App) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${s.own_dir()}/recent") ?? ""
+    s.recent = [l.clone() for l in text.lines() if !l.is_empty()]
+}
+
+priv fn App.save_recent(s: App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.make_own_dir()?
+    std.sys.write_text("${s.own_dir()}/recent", "${std.text.join(s.recent, "\n")}\n")?
+}
+
+/// Puts `alias` first in the list of hosts used last, and selects it.
+pub fn App.note_recent(mut s: App, alias: str) needs { std.sys.Fs } {
+    let list: Vec<str> = [alias.clone()]
+    for a in s.recent { if a != alias && list.len() < RECENT_MAX { list.push(a.clone()) } }
+    s.recent = move list
+    // Only the order of the list is at stake, so a failure stays quiet.
+    s.save_recent() ?? ()
+    s.filter()
+    s.select(alias)
+}
+
+// ---- tunnels
+
+/// The control socket of `alias`'s tunnel. ssh limits these paths to about 100 bytes, so the name
+/// is short whatever the alias.
+fn App.socket_of(s: App, alias: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(alias))
+    "${s.own_dir()}/t-${std.enc.hex_str(h.finish())[0..12]}"
+}
+
+/// Finds the tunnels that still run, and clears away the sockets of dead ones.
+/// shortcut: only on start, reload and after a command, so a tunnel that drops shows until then.
+pub fn App.scan_tunnels(mut s: App) needs { std.sys.Fs, std.sys.Process } {
+    let there = [e.name.clone() for e in std.sys.Fs.list(s.own_dir()) ?? [] if e.name.starts_with("t-")]
+    let live: Vec<str> = []
+    if !there.is_empty() {
+        for f in s.tree.files {
+            for b in f.blocks {
+                let .Some(alias) = b.aliases().get_cloned(0) else { continue }
+                let socket = s.socket_of(alias)
+                if there.find_index({ t => socket.ends_with("/$t") }) is .None { continue }
+                if s.control(alias, "check") { live.push(alias) } else { std.sys.Fs.remove(socket) ?? () }
+            }
+        }
+    }
+    s.tunnels = move live
+    s.refresh()
+}
+
+fn App.control(s: App, alias: str, what: str) -> bool needs { std.sys.Process } {
+    // Without the config: a mistake in it must not make a running tunnel look dead.
+    quiet_run("ssh", ["-F", "/dev/null", "-S", s.socket_of(alias), "-O", what.clone(), "--", alias.clone()]) is .Some(out) && out.0
+}
+
+/// Starts the host's forwards in the background, or stops them.
+pub fn App.toggle_tunnel(mut s: App, alias: str, b: sshconf.Block) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if s.tunnels.contains(alias) {
+        let stopped = s.control(alias, "exit")
+        s.scan_tunnels()
+        if stopped { s.say("Stopped the tunnel to $alias") } else { s.complain("The tunnel to $alias was already gone") }
+        return .Redraw
+    }
+    let (facts, _) = ask_ssh(s.config_args(), alias)
+    if facts.find_index({ f => is_forward(f.name) }) is .None {
+        s.complain("$alias forwards no port yet. Add one with e, LocalForward")
+        return .Redraw
+    }
+    let socket = s.socket_of(alias)
+    // ssh adds 17 characters while it creates the socket.
+    if socket.len() > 85 {
+        s.complain("The path ${s.own_dir()} is too long for a tunnel")
+        return .Redraw
+    }
+    s.make_own_dir() catch { std.sys.IoError { path, .. } => {
+        s.complain("Can't create $path")
+        return .Redraw
+    } }
+    let argv: Vec<str> = ["ssh"]
+    for a in s.config_args() { argv.push(a.clone()) }
+    for a in ["-f", "-N", "-M", "-S", socket, "-o", "ExitOnForwardFailure=yes", "-o", "ControlPersist=no", "-o", "RemoteCommand=none", "--", alias.clone()] { argv.push(a.clone()) }
+    s.leave = .Some(.Run { argv, good: "The tunnel to $alias runs in the background. t stops it", bad: "The tunnel to $alias didn't start", strict: true })
+    .Quit
+}
+
+fn is_forward(name: str) -> bool { name == "localforward" || name == "remoteforward" || name == "dynamicforward" }
+
+// ---- keys
+
+/// Asks before putting the host's public key on the server.
+pub fn App.ask_put_key(mut s: App, alias: str) needs { std.sys.Fs, std.sys.Process } {
+    let (facts, _) = ask_ssh(s.config_args(), alias)
+    for f in facts {
+        if f.name != "identityfile" { continue }
+        let path = sshconf.expand_home(s.tree.home, f.value)
+        let public = if path.ends_with(".pub") { path.clone() } else { "$path.pub" }
+        if !(std.sys.Fs.exists(public) ?? false) { continue }
+        s.put_key = public.clone()
+        return s.ask(.PutKey, "Put your key on this server?", ["$alias gets ${s.config_path(public)}", "Whoever holds the private key can then log in there."])
+    }
+    s.complain("Found no public key for $alias. Pick one with e, IdentityFile")
+}
+
+/// The command for it. `ssh-copy-id` first tries to log in with the key, which needs the private
+/// half; `-f` skips that for keys that only the agent has.
+pub fn App.put_key_argv(s: App, alias: str) -> Vec<str> needs { std.sys.Fs } {
+    let argv: Vec<str> = ["ssh-copy-id"]
+    for a in s.config_args() { argv.push(a.clone()) }
+    if !(std.sys.Fs.exists(s.put_key[0..s.put_key.len() - 4]) ?? false) { argv.push("-f") }
+    for a in ["-i", s.put_key.clone(), alias.clone()] { argv.push(a.clone()) }
+    argv
+}
+
+/// Under which name ssh stores the host's key, and in which files.
+/// shortcut: a known_hosts path with a space in it isn't found, `ssh -G` prints it unquoted.
+priv fn App.known_as(s: App, alias: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let (facts, _) = ask_ssh(s.config_args(), alias)
+    let name = fact(facts, "hostkeyalias")
+    if name.is_empty() {
+        let port = fact(facts, "port")
+        name = fact(facts, "hostname")
+        if port != "22" { name = "[$name]:$port" }
+    }
+    (name, [sshconf.expand_home(s.tree.home, f) for f in fact(facts, "userknownhostsfile").split(" ") if std.sys.Fs.exists(sshconf.expand_home(s.tree.home, f)) ?? false])
+}
+
+/// Asks before forgetting the host key, showing which one it is.
+pub fn App.ask_forget_key(mut s: App, alias: str) needs { std.sys.Fs, std.sys.Process } {
+    let (name, files) = s.known_as(alias)
+    let lines: Vec<str> = []
+    for f in files {
+        if quiet_run("ssh-keygen", ["-l", "-F", name.clone(), "-f", f.clone()]) is .Some(out) && out.0 {
+            for l in out.1.lines() { if !l.starts_with("#") { lines.push(l.clone()) } }
+        }
+        // ssh-keygen forgets whole lines, and one line may name several hosts.
+        if quiet_run("ssh-keygen", ["-F", name.clone(), "-f", f.clone()]) is .Some(out) && out.0 {
+            for l in out.1.lines() {
+                let names = l.split(" ")[0].clone()
+                if !l.starts_with("#") && names.contains(",") { lines.push("This also forgets the key for the others in $names") }
+            }
+        }
+    }
+    if lines.is_empty() { return s.complain("No host key stored for $name") }
+    lines.push("Do this only if you know why the key changed, for example after a reinstall. Otherwise someone may be posing as the server.")
+    s.ask(.ForgetKey, "Forget the host key of $name?", lines)
+}
+
+pub fn App.forget_key(mut s: App, alias: str) needs { std.sys.Fs, std.sys.Process } {
+    let (name, files) = s.known_as(alias)
+    for f in files {
+        if !(quiet_run("ssh-keygen", ["-R", name.clone(), "-f", f.clone()]) is .Some(out) && out.0) { return s.complain("Couldn't change $f") }
+    }
+    s.say("Forgot the host key of $name. ssh asks about the new one when you connect")
+}

@@ -31,13 +31,13 @@ pub fn draw(mut s: App, mut v: tui.View<Msg>) {
             .Form => draw_form(mut s, mut v),
             .Pick => draw_picker(mut s, mut v),
             .Text => draw_text(s, mut v),
-            .List | .Delete | .NewFolder => draw_list(mut s, mut v),
+            .List | .Ask | .Name => draw_list(mut s, mut v),
         }
         draw_status(s, mut v)
         draw_hints(s, mut v)
     }
-    if s.screen is .Delete { draw_delete(s, mut v) }
-    if s.screen is .NewFolder { draw_new_folder(mut s, mut v) }
+    if s.screen is .Ask { draw_question(s, mut v) }
+    if s.screen is .Name { draw_name(mut s, mut v) }
 }
 
 priv fn draw_status(s: App, mut v: tui.View<Msg>) {
@@ -53,7 +53,11 @@ priv fn draw_hints(s: App, mut v: tui.View<Msg>) {
         .List => if s.searching {
             [("enter", "connect"), ("tab", "keep filter"), ("esc", "clear"), ("#tag", ""), ("user:root", ""), ("jump:bastion", ""), ("forward:yes", ""), ("folder:work", "")]
         } else {
-            [("enter", "connect"), ("/", "search"), ("n", "new"), ("f", "new folder"), ("e", "edit"), ("c", "copy"), ("m", "move"), ("d", "delete"), ("i", "resolved"), ("o", "open in editor"), ("tab", "folders"), ("q", "quit")]
+            if s.on_folders {
+                [("enter", "hosts"), ("n", "new host"), ("f", "new folder"), ("e", "settings for all its hosts"), ("m", "rename"), ("d", "delete"), ("tab", "hosts"), ("?", "all keys"), ("q", "quit")]
+            } else {
+                [("enter", "connect"), ("/", "search"), ("space", "mark"), ("n", "new"), ("e", "edit"), ("m", "move"), ("#", "tags"), ("d", "delete"), ("t", "tunnel"), ("s", "sftp"), ("tab", "folders"), ("?", "all keys"), ("q", "quit")]
+            }
         },
         .Form => if s.form.input is .Some(_) {
             [("enter", "keep"), ("esc", "cancel")]
@@ -69,8 +73,8 @@ priv fn draw_hints(s: App, mut v: tui.View<Msg>) {
         } else {
             [("type", "filter, or a new name like customers/acme"), ("enter", "choose"), ("esc", "cancel")]
         },
-        .NewFolder => [("enter", "create"), ("esc", "cancel")],
-        .Delete => [("y", "delete"), ("n", "keep")],
+        .Name => [("enter", "do it"), ("esc", "cancel")],
+        .Ask => [("y", "yes"), ("n", "no")],
         .Text => [("up/down", "scroll"), ("any key", "back")],
     }
     let l = look(v.theme())
@@ -106,6 +110,7 @@ priv fn draw_list(mut s: App, mut v: tui.View<Msg>) {
         } else {
             v.text_untrusted(if s.search.is_empty() { "" } else { "/${s.search.text()}" }, width: .Fill, foreground: th.text.foreground)
         }
+        if !s.marks.is_empty() { v.text("${s.marks.len()} marked", foreground: th.warn.foreground) }
         v.text("${s.rows.len()} shown", foreground: th.quiet.foreground)
     }
     v.row(width: .Fill, height: .Fill) { v =>
@@ -161,7 +166,8 @@ priv fn draw_host(s: App, i: u64, mut v: tui.View<Msg>) {
     let real = !b.aliases().is_empty()
     v.indexed(i) { v =>
         v.row_keyed("host", width: .Fill, height: .fixed(1), gap: 1, selected: on, background: if on { th.selected } else { th.base }) { v =>
-            v.text_untrusted(title_of(b), width: .FillWeight(3), bold: on, dim: !real, foreground: if real { th.text.foreground } else { th.quiet.foreground })
+            let sign = if s.marks.contains(s.rows[i]) { "+ " } else if s.tunnels.contains(b.aliases().get(0) ?? "") { "\u{25cf} " } else { "" }
+            v.text_untrusted("$sign${title_of(b)}", width: .FillWeight(3), bold: on, dim: !real, foreground: if real { th.text.foreground } else { th.quiet.foreground })
             v.text_untrusted(if real { address(b) } else { "" }, width: .FillWeight(5), foreground: th.quiet.foreground)
             v.text_untrusted(b.word("proxyjump").replace(",", " > "), width: .FillWeight(3), foreground: th.warn.foreground)
             v.text_untrusted(std.text.join(["#$t" for t in sshconf.split_tags(b.meta("tags"))], " "), width: .FillWeight(2), foreground: th.link.foreground)
@@ -173,6 +179,16 @@ priv fn draw_host(s: App, i: u64, mut v: tui.View<Msg>) {
 priv fn draw_details(s: App, mut v: tui.View<Msg>, width: tui.Sizing, height: tui.Sizing) {
     let th = v.theme()
     v.col(width: width, height: height, border: .Rounded, border_color: th.border, padding: .x(1), clip: true) { v =>
+        if s.on_folders && s.folder_name() is .Some(name) {
+            v.text_untrusted("Every host in $name", bold: true, foreground: th.title.foreground, width: .Fill)
+            for f in s.tree.files {
+                if f.folder != name { continue }
+                let opts = sshconf.settings_draft(f.blocks).opts
+                for o in opts { draw_option(o.name, o.value, mut v) }
+                if opts.is_empty() { v.text("shares no settings yet. Press e to add some.", width: .Fill, wrap: true, foreground: th.quiet.foreground) }
+            }
+            return
+        }
         let .Some(r) = s.current() else { return }
         let b = s.block(r)
         v.text_untrusted(title_of(b), bold: true, foreground: th.title.foreground, width: .Fill)
@@ -185,30 +201,38 @@ priv fn draw_details(s: App, mut v: tui.View<Msg>, width: tui.Sizing, height: tu
             v.text_untrusted("you > ${jump.replace(",", " > ")} > ${b.aliases().get(0) ?? ""}", foreground: th.warn.foreground, width: .Fill, wrap: true)
         }
         for l in b.lines {
-            if l.name.is_empty() { continue }
-            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
-                v.text_untrusted(l.name, width: .fixed(16), foreground: th.quiet.foreground)
-                v.text_untrusted(l.value, width: .Fill, foreground: th.text.foreground)
-            }
+            if !l.name.is_empty() { draw_option(l.name, l.value, mut v) }
         }
     }
 }
 
-priv fn draw_delete(s: App, mut v: tui.View<Msg>) {
-    let .Some(r) = s.current() else { return }
-    tui.kit.modal(mut v, "delete", "Delete this host?", .{ width: .fixed(56) }) { v =>
-        v.text_untrusted(title_of(s.block(r)), bold: true)
-        v.text_untrusted("from ${s.config_path(s.tree.files[r.file].path)}", width: .Fill)
-        v.text("The previous version stays beside it as a hidden .sshcm-bak file", width: .Fill, dim: true)
+priv fn draw_option(name: str, value: str, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.text_untrusted(name, width: .fixed(16), foreground: th.quiet.foreground)
+        v.text_untrusted(value, width: .Fill, foreground: th.text.foreground)
     }
 }
 
-priv fn draw_new_folder(mut s: App, mut v: tui.View<Msg>) {
+priv fn draw_question(s: App, mut v: tui.View<Msg>) {
     let th = v.theme()
-    tui.kit.modal(mut v, "new-folder", "New folder", .{ width: .fixed(56) }) { v =>
+    tui.kit.modal(mut v, "question", "Please confirm", .{ width: .fixed(64) }) { v =>
+        v.text_untrusted(s.question.title, bold: true, width: .Fill, wrap: true)
+        for l in s.question.lines { v.text_untrusted(l, width: .Fill, wrap: true, foreground: th.quiet.foreground) }
+    }
+}
+
+priv fn draw_name(mut s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let (title, sample, hint) = match s.naming {
+        .NewFolder => ("New folder", "customers/acme/prod", "a/b/c makes all three levels"),
+        .RenameFolder => ("Rename folder", "customers/acme", "the folders in it move along"),
+        .Tags => ("Change tags", "prod -old", "adds prod and takes old away"),
+    }
+    tui.kit.modal(mut v, "name", title, .{ width: .fixed(56) }) { v =>
         s.name.sync_scroll(std.num.min<u16>(room(v.width(), 4), 52), 1)
-        tui.text_input_themed(mut v, "name", mut s.name, "customers/acme/prod")
-        v.text("a/b/c makes all three levels", width: .Fill, dim: true)
+        tui.text_input_themed(mut v, "name", mut s.name, sample)
+        v.text(hint, width: .Fill, dim: true)
         // The modal covers the middle of the screen, so say what is wrong right here too.
         if s.failed { v.text_untrusted(s.status, width: .Fill, wrap: true, foreground: th.warn.foreground) }
     }
@@ -236,7 +260,7 @@ priv fn draw_form(mut s: App, mut v: tui.View<Msg>) {
     let fields = s.form.fields()
     let lines = form_lines(s.form, fields)
     let rows = if v.height() > 7 { (v.height() - 6).to_u64() } else { 1 }
-    let title = if s.form.original is .None { "New host" } else if s.form.dirty { "Edit host (not saved)" } else { "Edit host" }
+    let title = if s.form.settings { "Settings for every host in ${s.form.folder}${if s.form.dirty { " (not saved)" } else { "" }}" } else if s.form.original is .None { "New host" } else if s.form.dirty { "Edit host (not saved)" } else { "Edit host" }
     // Long names need room, but not at the cost of the values.
     let name_width: u16 = if v.width() >= 100 { 36 } else if v.width() >= 60 { 28 } else { 18 }
     v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 1, background: th.raised) { v =>
@@ -247,7 +271,7 @@ priv fn draw_form(mut s: App, mut v: tui.View<Msg>) {
             tui.text_input_themed(mut v, "find", mut find, "keepalive, compression, x11 ...")
             s.form.find = .Some(move find)
         } else {
-            v.text(title, bold: true, foreground: th.accent.foreground)
+            v.text_untrusted(title, bold: true, foreground: th.accent.foreground)
         }
     }
     v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(1), clip: true) { v =>
@@ -271,9 +295,17 @@ priv fn draw_form(mut s: App, mut v: tui.View<Msg>) {
                                 tui.text_input_themed(mut v, "input", mut input, s.form.hint_of(x))
                                 s.form.input = .Some(move input)
                             } else if value.is_empty() {
-                                v.text(if on { s.form.hint_of(x) } else { "-" }, width: .Fill, foreground: th.faint.foreground)
+                                let now = s.form.effective(x)
+                                let hint = if on { s.form.hint_of(x) } else { "" }
+                                let gap = if now.is_empty() || hint.is_empty() { "" } else { ".  " }
+                                v.text_untrusted(if now.is_empty() && hint.is_empty() { "-" } else { "$now$gap$hint" }, width: .Fill, foreground: th.faint.foreground)
                             } else {
-                                v.text_untrusted(value, width: .Fill, foreground: th.text.foreground)
+                                let instead = s.form.instead(x)
+                                if instead.is_empty() {
+                                    v.text_untrusted(value, width: .Fill, foreground: th.text.foreground)
+                                } else {
+                                    v.text_untrusted("$value  ($instead)", width: .Fill, foreground: th.warn.foreground)
+                                }
                             }
                         }
                         v.on_click(.Field(i))
@@ -334,7 +366,7 @@ priv fn draw_picker(mut s: App, mut v: tui.View<Msg>) {
 priv fn draw_text(s: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.row(width: .Fill, height: .fixed(1), padding: .x(1), background: th.raised) { v =>
-        v.text("What ssh makes of it (ssh -G)", bold: true, foreground: th.accent.foreground)
+        v.text_untrusted(s.text_title, bold: true, foreground: th.accent.foreground)
     }
     v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border, padding: .x(1), clip: true) { v =>
         for i in s.text_at..std.num.min<u64>(s.text.len(), s.text_at + v.height().to_u64()) {
