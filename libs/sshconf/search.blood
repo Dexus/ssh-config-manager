@@ -1,0 +1,61 @@
+/// Search over hosts. Every word must match:
+///   web           part of an alias, address, user, tag, folder or note
+///   #prod         a tag starting with "prod"
+///   user:root     any ssh option, by its name; "user:" alone finds hosts that set it
+///   jump: key: agent: forward: folder: host:   short forms
+namespace sshconf
+
+priv fn any_value(b: Block, keys: Vec<str>, want: str) -> bool {
+    for l in b.lines {
+        for k in keys {
+            if same_key(l.name, k) && lower(l.value).contains(want) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the host lets anything through: agent, X11 or ports.
+pub fn Block.forwards(b: Block) -> bool {
+    lower(b.word("forwardagent")) != "no" && !b.get("forwardagent").is_empty()
+        || lower(b.word("forwardx11")) == "yes"
+        || any_value(b, ["localforward", "remoteforward", "dynamicforward"], "")
+}
+
+priv fn term_matches(b: Block, folder: str, term: str) -> bool {
+    if term.starts_with("#") {
+        let want = term[1..term.len()].clone()
+        for t in split_tags(b.meta("tags")) {
+            if lower(t).starts_with(want) { return true }
+        }
+        return false
+    }
+    let at = term.find(":") ?? 0
+    // "fe80::1" is an address, not an option called "fe80".
+    if at > 0 && !term[at + 1..term.len()].contains(":") {
+        let key = term[0..at].clone()
+        let want = term[at + 1..term.len()].clone()
+        return match key {
+            "tag" => lower(b.meta("tags")).contains(want),
+            "note" => lower(b.meta("note")).contains(want),
+            "folder" => lower(folder).starts_with(want),
+            "host" => any_value(b, ["hostname"], want) || lower(b.head.value).contains(want),
+            "jump" => any_value(b, ["proxyjump"], want),
+            "key" => any_value(b, ["identityfile"], want),
+            "agent" => any_value(b, ["forwardagent"], want),
+            "forward" => if want == "no" { !b.forwards() } else if want.is_empty() || want == "yes" { b.forwards() } else { any_value(b, ["localforward", "remoteforward", "dynamicforward"], want) },
+            _ => any_value(b, [key.clone()], want),
+        }
+    }
+    lower(b.head.value).contains(term)
+        || any_value(b, ["hostname", "user"], term)
+        || lower(b.meta("tags")).contains(term)
+        || lower(b.meta("note")).contains(term)
+        || lower(folder).contains(term)
+}
+
+pub fn matches(b: Block, folder: str, query: str) -> bool {
+    for term in lower(query).split(" ") {
+        if !term.is_empty() && !term_matches(b, folder, term) { return false }
+    }
+    true
+}

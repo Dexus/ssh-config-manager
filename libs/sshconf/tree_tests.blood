@@ -1,0 +1,191 @@
+namespace sshconf
+
+test "globs and folders" {
+    assert segment_matches("*.conf", "a.conf") && !segment_matches("*.conf", ".a.conf") && !segment_matches("*.conf", "a.conf.bak")
+    assert segment_matches("a?c", "abc") && !segment_matches("a?c", "ac") && segment_matches("*", "x")
+    assert path_matches("/h/*/b", "/h/a/b") && !path_matches("/h/*", "/h/a/b")
+    check_folder("customers/acme-1")?
+    for bad in ["", "a//b", "../x", "a/b/c/d", "a b", "a*"] { assert (try check_folder(bad)) is .Err(_) }
+}
+
+test "search terms" {
+    let b = parse("Host web1\n  # tags: prod, db\n  HostName 10.1.1.1\n  User root\n  ProxyJump a,b\n  ForwardAgent yes\n")[1].clone()
+    for q in ["", "web", "10.1", "#prod", "#PR", "tag:db", "user:root", "user:", "jump:b", "agent:yes", "forward:yes", "folder:work", "work web #db"] {
+        assert matches(b, "work/x", q)
+    }
+    for q in ["nope", "#rod", "user:bob", "forward:no", "port:", "web nope"] { assert !matches(b, "work/x", q) }
+}
+
+test "loads includes, moves a host into a folder, and ssh agrees" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dir = "$home/.ssh"
+        std.sys.Fs.make_dir_all("$dir/extra")?
+        std.sys.write_text("$dir/config", "Include $dir/extra/*\n\nHost a\n  HostName a.example\n\nHost *\n  User me\n")?
+        std.sys.write_text("$dir/extra/work", "Host w\n  Port 2200\n")?
+        let t = load(dir, home)?
+        assert t.files.len() == 2 && t.files[1].folder == "extra/work"
+        let .Some(at) = t.find("a") else { assert false; return }
+        assert at.0 == 0
+        let to = t.folder("customers/acme")?
+        let b = remove_block(mut t.files[0].blocks, at.1, false)
+        append_block(mut t.files[to].blocks, move b)
+        assert t.commit([to, 0], "a")? is .Included
+        assert std.sys.Fs.read_text("$dir/.config.sshcm-orig")?.contains("Host a")
+        assert std.sys.Fs.read_text("$dir/config.d/customers/acme.conf")? == "Host a\n  HostName a.example\n"
+        assert std.sys.Fs.read_text("$dir/config")?.contains("\nInclude config.d/*.conf config.d/*/*.conf config.d/*/*/*.conf\n")
+        let again = load(dir, home)?
+        assert again.files.len() == 3
+        let .Some(moved) = again.find("a") else { assert false; return }
+        assert again.files[moved.0].folder == "customers/acme"
+        let cmd = std.sys.command("ssh")
+        // ssh takes ~ from the user database, not from this test's home, so ask about the folder file.
+        cmd.args = ["-G", "-F", "$dir/config.d/customers/acme.conf", "a"]
+        let out = std.sys.Process.run(cmd)?.stdout
+        assert out.contains("hostname a.example\n")
+    }
+}
+
+test "a config ssh refuses is rolled back, and outside edits are not overwritten" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let text = "Host a\n  Port 22\n"
+        std.sys.write_text("$dir/config", text)?
+        let t = load(dir, dir)?
+        let d = t.files[0].blocks[1].draft()
+        d.opts[0].value = "lots"
+        t.files[0].blocks[1].apply(d)?
+        assert (try t.commit([0], "a")) is .Err(.Rejected { .. })
+        assert std.sys.Fs.read_text("$dir/config")? == text
+        let fresh = load(dir, dir)?
+        std.sys.write_text("$dir/config", "Host b\n")?
+        assert (try fresh.commit([0], "a")) is .Err(.Stale { .. })
+        assert std.sys.Fs.read_text("$dir/config")? == "Host b\n"
+    }
+}
+
+test "a symlinked config stays a symlink" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/dotfile", "Host a\n  Port 22\n")?
+        std.sys.Fs.symlink("$dir/dotfile", "$dir/config")?
+        let t = load(dir, dir)?
+        let d = t.files[0].blocks[1].draft()
+        d.opts[0].value = "23"
+        t.files[0].blocks[1].apply(d)?
+        let _ = t.commit([0], "a")?
+        assert std.sys.Fs.stat("$dir/config")?.kind is .Symlink
+        assert std.sys.Fs.read_text("$dir/dotfile")?.contains("Port 23")
+    }
+}
+
+priv fn resolved(dir: str, alias: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ssh")
+    cmd.args = ["-G", "-F", "$dir/config", "--", alias.clone()]
+    std.sys.Process.run(cmd)?.stdout
+}
+
+test "a deleted host stays gone under a wildcard Include, and only good saves replace the backup" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/config.d")?
+        std.sys.write_text("$dir/config", "Include $dir/config.d/*\n")?
+        std.sys.write_text("$dir/config.bak", "mine")?
+        std.sys.write_text("$dir/config.d/work.conf", "Host w\n  HostName gone.example\n")?
+        let t = load(dir, dir)?
+        let _ = remove_block(mut t.files[1].blocks, 1, true)
+        let _ = t.commit([1], "localhost")?
+        assert !resolved(dir, "w")?.contains("gone.example")
+        assert load(dir, dir)?.files.len() == 2
+        let kept = backup_path("$dir/config.d/work.conf")
+        assert std.sys.Fs.read_text(kept)?.contains("gone.example")
+        t.files[1].blocks = parse("Host w\n  Port lots\n")
+        assert (try t.commit([1], "w")) is .Err(.Rejected { .. })
+        assert std.sys.Fs.read_text(kept)?.contains("gone.example")
+        // The refused edit is gone from memory too, so a later save can't write it.
+        assert t.find("w") is .None
+        assert std.sys.Fs.read_text("$dir/config.bak")? == "mine"
+    }
+}
+
+test "saving never switches on a file that was off or conditional" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/config.d")?
+        let main = "Host db\n  User dbadmin\nMatch host *.vpn\n  Include $dir/config.d/vpn.conf\n"
+        std.sys.write_text("$dir/config", main)?
+        std.sys.write_text("$dir/config.d/vpn.conf", "Host *\n  User vpnuser\n")?
+        std.sys.write_text("$dir/config.d/off.conf", "Host db\n  Port 9\n")?
+        let t = load(dir, dir)?
+        assert t.commit([t.folder("vpn")?], "db")? is .Plain
+        assert t.commit([t.folder("off")?], "db")? is .Unread
+        assert std.sys.Fs.read_text("$dir/config")? == main
+        let to = t.folder("fresh")?
+        t.files[to].blocks = parse("Host f\n  User fresh\n")
+        assert t.commit([to], "f")? is .Included
+        let db = resolved(dir, "db")?
+        assert db.contains("user dbadmin\n") && db.contains("port 22\n") && resolved(dir, "f")?.contains("user fresh\n")
+    }
+}
+
+test "same folder name, same file twice, and links to nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/dot")?
+        std.sys.Fs.symlink("$dir/dot", "$dir/config.d")?
+        std.sys.Fs.symlink("$dir/missing", "$dir/dot/x.conf")?
+        std.sys.write_text("$dir/dot/work.conf", "Host one\n")?
+        std.sys.write_text("$dir/work.conf", "Host two\n")?
+        std.sys.write_text("$dir/config", "Include $dir/work.conf $dir/dot/*.conf\n")?
+        let t = load(dir, dir)?
+        assert t.files.len() == 3
+        assert t.files[1].folder == "work" && t.files[2].folder == "dot/work"
+        std.sys.write_text("$dir/config", "Include $dir/work.conf $dir/config.d/*.conf\n")?
+        let u = load(dir, dir)?
+        assert u.files.len() == 3 && u.files[2].folder == "$dir/config.d/work.conf"
+        let name = u.files[2].folder.clone()
+        assert u.folder(name)? == 2
+    }
+}
+
+test "a host that refuses connections can be saved, but not with a mistake after it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let t = load(dir, dir)?
+        t.files[0].blocks = parse("Host old\n  RefuseConnection \"moved to new\"\n")
+        let _ = t.commit([0], "old")?
+        t.files[0].blocks = parse("Host old\n  RefuseConnection \"moved to new\"\n  Port lots\n")
+        assert (try t.commit([0], "old")) is .Err(.Rejected { .. })
+        t.files[0].blocks = parse("Host old\n  RefuseConnection\n")
+        assert (try t.commit([0], "old")) is .Err(.Rejected { .. })
+    }
+}
+
+test "an Include may use the environment, and folder names ignore case" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshconf")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/work")?
+        std.sys.write_text("$dir/config", "Include $${PLACE}/work/*.conf $${UNSET}/*.conf\n")?
+        std.sys.write_text("$dir/work/a.conf", "Host a\n")?
+        assert load(dir, dir)?.find("a") is .None
+        let t = load(dir, dir, ["PLACE=$dir", "EMPTY="])?
+        assert t.find("a") is .Some((1, 1))
+        assert t.folder("Work/A")? == 1 && t.files.len() == 2
+    }
+}

@@ -1,0 +1,111 @@
+namespace sshconf
+
+const SAMPLE: str = "# mine\nUser=root\n\n# Web box\nHost web web.lan\n    # tags: prod, web\n    HostName 10.0.0.1 # main\n\tPort 2222\n\n    # keep me\n\nMatch host \"a b\" exec true\n  User x\nHost *\n    ServerAliveInterval 30\n"
+
+test "parse and render keep every byte" {
+    for t in [SAMPLE, "", "\n", "Host a", "Host a\r\n  User b\r\n", "# only\n", "\n\n#c\nHost x\n\n\n"] {
+        assert render(parse(t)) == t
+    }
+}
+
+test "reads names, options and metadata" {
+    let b = parse(SAMPLE)
+    assert b.len() == 4
+    assert b[0].kind is .Global && b[0].get("user") == "root"
+    assert b[1].lead.len() == 1 && b[1].lead[0] == "# Web box"
+    assert b[1].aliases().len() == 2 && b[1].aliases()[1] == "web.lan"
+    assert b[1].word("hostname") == "10.0.0.1" && b[1].word("PORT") == "2222"
+    assert split_tags(b[1].meta("tags")).len() == 2
+    assert b[2].kind is .Match && words(b[2].head.value)[1] == "a b"
+    assert b[3].aliases().is_empty()
+}
+
+test "an unchanged draft changes nothing" {
+    let b = parse(SAMPLE)
+    for i in 0..b.len() {
+        let d = b[i].draft()
+        b[i].apply(d)?
+    }
+    assert render(b) == SAMPLE
+}
+
+test "edits touch only their lines" {
+    let b = parse(SAMPLE)
+    let d = b[1].draft()
+    d.head = "web2"
+    d.tags = "prod"
+    d.note = "the big one"
+    d.opts[1].value = "22"
+    d.opts.push(Opt { name: "ProxyJump", value: "a,b", line: .None })
+    b[1].apply(d)?
+    assert render(b).contains("HostName 10.0.0.1 # main\n    Port 22\n    ProxyJump a,b\n\n    # keep me\n")
+    assert render(b).contains("Host web2\n")
+    assert b[1].meta("tags") == "prod" && b[1].meta("note") == "the big one"
+    let gone = b[1].draft()
+    gone.opts[0].value = ""
+    gone.tags = ""
+    b[1].apply(gone)?
+    assert b[1].get("hostname") == "" && b[1].meta("tags") == ""
+}
+
+test "refuses text that would inject lines or sections" {
+    let b = Block.new_host()
+    let d = b.draft()
+    assert (try b.apply(d)) is .Err(_)
+    d.head = "a\nHost b"
+    assert (try b.apply(d)) is .Err(_)
+    d.head = "a"
+    d.opts.push(Opt { name: "Host", value: "x", line: .None })
+    assert (try b.apply(d)) is .Err(_)
+    d.opts[0].name = "Bad Name"
+    assert (try b.apply(d)) is .Err(_)
+    d.opts[0].name = "User"
+    b.apply(d)?
+    assert b.get("user") == "x"
+}
+
+test "append and remove" {
+    let b = parse("")
+    let h = Block.new_host()
+    let d = h.draft()
+    d.head = "one"
+    d.opts.push(Opt { name: "User", value: "me", line: .None })
+    h.apply(d)?
+    append_block(mut b, h.clone())
+    assert render(b) == "Host one\n    User me\n"
+    append_block(mut b, move h)
+    assert render(b) == "Host one\n    User me\n\nHost one\n    User me\n"
+    let s = parse(SAMPLE)
+    let _ = remove_block(mut s, 1, true)
+    assert render(s) == "# mine\nUser=root\n\n# Web box\n\nMatch host \"a b\" exec true\n  User x\nHost *\n    ServerAliveInterval 30\n"
+}
+
+test "words follow ssh's quoting" {
+    // Each pair was checked against `ssh -G` (OpenSSH 10.6).
+    assert words("'a b'")[0] == "a b" && words("c\\ d")[0] == "c d" && words("\"e\\\"f\"")[0] == "e\"f"
+    assert words("g\\h")[0] == "g\\h" && words("'i\\'j'")[0] == "i'j" && words("\"k\\ l\"")[0] == "k\\ l"
+    assert words("a z#y # Host b").len() == 2
+}
+
+test "a plain host goes before Host * and Match, a broad one after" {
+    let b = parse("Host a\n    User x\n\n# defaults\nHost *\n    User me\n")
+    append_block(mut b, parse("Host c\n    User root")[1].clone())
+    assert render(b) == "Host a\n    User x\n\nHost c\n    User root\n\n# defaults\nHost *\n    User me\n"
+    append_block(mut b, parse("Host *.lan\n    Port 2")[1].clone())
+    assert render(b).ends_with("    User me\n\nHost *.lan\n    Port 2\n")
+    let only = parse("Host *\n  User me\n")
+    append_block(mut only, parse("Host c")[1].clone())
+    assert render(only) == "Host c\n\nHost *\n  User me\n"
+}
+
+test "removing a host leaves comments about other things" {
+    let b = parse("Host a\n  User x\n  # mine\n\n# ==== Customers ====\n\n#Host old\n#  Port 1\n\nHost b\n")
+    let gone = remove_block(mut b, 1, false)
+    assert gone.lines.len() == 2 && gone.lines[1].raw == "  # mine"
+    assert render(b) == "# ==== Customers ====\n\n#Host old\n#  Port 1\n\nHost b\n"
+}
+
+test "a tag typed with its # is the same tag" {
+    assert split_tags("#prod, c# #db") == ["prod", "c#", "db"] && split_tags("#, ").is_empty()
+    assert matches(parse("Host a\n  # tags: #prod\n")[1], "", "#prod")
+}

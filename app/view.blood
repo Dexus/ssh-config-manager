@@ -1,0 +1,343 @@
+/// Draws the whole screen from the state.
+namespace app
+
+priv struct Look { key: tui.Style, quiet: tui.Style, text: tui.Style, warn: tui.Style, ok: tui.Style }
+
+priv fn look(th: tui.Theme) -> Look {
+    Look {
+        key: .{ foreground: th.accent.foreground, bold: true },
+        quiet: .{ foreground: th.quiet.foreground },
+        text: .{ foreground: th.text.foreground },
+        warn: .{ foreground: th.warn.foreground },
+        ok: .{ foreground: th.ok.foreground },
+    }
+}
+
+/// `total` less `used`, but never under 4, for terminals too small to matter.
+priv fn room(total: u16, used: u16) -> u16 { if total > used + 4 { total - used } else { 4 } }
+
+/// First row to show so that `sel` stays inside `rows` visible rows.
+pub fn window(sel: u64, len: u64, rows: u64) -> (u64, u64) {
+    let n = std.num.max<u64>(rows, 1)
+    let first = if sel >= n { sel - n + 1 } else { 0 }
+    (first, std.num.min<u64>(first + n, len))
+}
+
+pub fn draw(mut s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(width: .Fill, height: .Fill, background: th.base) { v =>
+        match s.screen {
+            .Form => draw_form(mut s, mut v),
+            .Pick => draw_picker(mut s, mut v),
+            .Text => draw_text(s, mut v),
+            .List | .Delete | .NewFolder => draw_list(mut s, mut v),
+        }
+        draw_status(s, mut v)
+        draw_hints(s, mut v)
+    }
+    if s.screen is .Delete { draw_delete(s, mut v) }
+    if s.screen is .NewFolder { draw_new_folder(mut s, mut v) }
+}
+
+priv fn draw_status(s: App, mut v: tui.View<Msg>) {
+    let l = look(v.theme())
+    let st = if s.failed { l.warn } else { l.ok }
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v =>
+        v.text_untrusted(s.status, foreground: st.foreground, width: .Fill)
+    }
+}
+
+priv fn draw_hints(s: App, mut v: tui.View<Msg>) {
+    let hints: Vec<(str, str)> = match s.screen {
+        .List => if s.searching {
+            [("enter", "connect"), ("tab", "keep filter"), ("esc", "clear"), ("#tag", ""), ("user:root", ""), ("jump:bastion", ""), ("forward:yes", ""), ("folder:work", "")]
+        } else {
+            [("enter", "connect"), ("/", "search"), ("n", "new"), ("f", "new folder"), ("e", "edit"), ("c", "copy"), ("m", "move"), ("d", "delete"), ("i", "resolved"), ("o", "open in editor"), ("tab", "folders"), ("q", "quit")]
+        },
+        .Form => if s.form.input is .Some(_) {
+            [("enter", "keep"), ("esc", "cancel")]
+        } else if s.form.find is .Some(_) {
+            [("type", "part of an option or what it does"), ("up/down", "select"), ("enter", "go to it")]
+        } else {
+            [("enter", "change"), ("/", "find an option"), ("t", "type it"), ("x", "clear"), ("s", "save"), ("esc", "back")]
+        },
+        .Pick => if s.picker.kind is .Jump {
+            [("type", "filter, or user@host:port"), ("space", "add / remove"), ("enter", "done"), ("esc", "cancel")]
+        } else if s.picker.kind is .Key {
+            [("type", "filter"), ("enter", "use this key"), ("esc", "cancel")]
+        } else {
+            [("type", "filter, or a new name like customers/acme"), ("enter", "choose"), ("esc", "cancel")]
+        },
+        .NewFolder => [("enter", "create"), ("esc", "cancel")],
+        .Delete => [("y", "delete"), ("n", "keep")],
+        .Text => [("up/down", "scroll"), ("any key", "back")],
+    }
+    let l = look(v.theme())
+    v.box(width: .Fill, height: .fixed(2), padding: .x(1), clip: true) { v =>
+        v.rich(width: .Fill, wrap: true) { v =>
+            for h in hints {
+                // No-break spaces keep a key and its label on one line.
+                v.span(h.0.replace(" ", "\u{a0}"), l.key)
+                v.span("\u{a0}${h.1.replace(" ", "\u{a0}")}", l.quiet)
+                v.span("  ", l.quiet)
+            }
+        }
+    }
+}
+
+// ---- hosts
+
+priv fn draw_list(mut s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let l = look(th)
+    let wide = v.width() >= 110
+    let high = v.height()
+    // Header 1, status 1, hints 2, borders 2, titles 1.
+    let body = if high > 9 { high - 7 } else { 2 }
+    let details: u16 = if wide || body < 16 { 0 } else { 10 }
+    let list_rows = (body - details).to_u64()
+    v.row(width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { v =>
+        v.text("sshcm", foreground: th.accent.foreground, bold: true)
+        if s.searching {
+            v.text("/", foreground: th.accent.foreground)
+            s.search.sync_scroll(room(v.width(), 30), 1)
+            tui.text_input_themed(mut v, "search", mut s.search, "name, address, #tag, user:root, jump:bastion ...")
+        } else {
+            v.text_untrusted(if s.search.is_empty() { "" } else { "/${s.search.text()}" }, width: .Fill, foreground: th.text.foreground)
+        }
+        v.text("${s.rows.len()} shown", foreground: th.quiet.foreground)
+    }
+    v.row(width: .Fill, height: .Fill) { v =>
+        v.col(width: .fixed(24), height: .Fill, border: .Rounded, border_color: if s.on_folders { th.border_focus } else { th.border }, padding: .x(1), clip: true) { v =>
+            v.text("Folders", foreground: l.quiet.foreground)
+            let (from, to) = window(s.folder, s.folders.len(), body.to_u64())
+            for i in from..to {
+                let f = s.folders[i]
+                let on = i == s.folder
+                v.indexed(i) { v =>
+                    v.row_keyed("folder", width: .Fill, height: .fixed(1), gap: 1, selected: on, background: if on { th.selected } else { th.base }) { v =>
+                        v.text_untrusted(f.label, width: .Fill, bold: on, foreground: th.text.foreground)
+                        v.text("${f.count}", foreground: th.quiet.foreground)
+                    }
+                    v.on_click(.Folder(i))
+                }
+            }
+        }
+        v.col(width: .Fill, height: .Fill) { v =>
+            v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: if s.on_folders { th.border } else { th.border_focus }, padding: .x(1), clip: true) { v =>
+                v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.text("Host", width: .FillWeight(3), foreground: l.quiet.foreground)
+                    v.text("Address", width: .FillWeight(5), foreground: l.quiet.foreground)
+                    v.text("Through", width: .FillWeight(3), foreground: l.quiet.foreground)
+                    v.text("Tags", width: .FillWeight(2), foreground: l.quiet.foreground)
+                }
+                let (from, to) = window(s.sel, s.rows.len(), list_rows)
+                for i in from..to { draw_host(s, i, mut v) }
+                if s.rows.is_empty() {
+                    v.text(if s.search.is_empty() { "No hosts here yet. Press n to add one." } else { "Nothing matches. Esc clears the search." }, foreground: th.quiet.foreground)
+                }
+            }
+            if details > 0 { draw_details(s, mut v, .Fill, .fixed(details)) }
+        }
+        if wide { draw_details(s, mut v, .fixed(42), .Fill) }
+    }
+}
+
+pub fn address(b: sshconf.Block) -> str {
+    let host = b.word("hostname")
+    let user = b.word("user")
+    let port = b.word("port")
+    let out = if user.is_empty() { "" } else { "$user@" }
+    out.push(if host.is_empty() { b.aliases().get(0) ?? "" } else { host })
+    if !port.is_empty() && port != "22" { out.push(":$port") }
+    out
+}
+
+priv fn draw_host(s: App, i: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let b = s.block(s.rows[i])
+    let on = i == s.sel
+    let real = !b.aliases().is_empty()
+    v.indexed(i) { v =>
+        v.row_keyed("host", width: .Fill, height: .fixed(1), gap: 1, selected: on, background: if on { th.selected } else { th.base }) { v =>
+            v.text_untrusted(title_of(b), width: .FillWeight(3), bold: on, dim: !real, foreground: if real { th.text.foreground } else { th.quiet.foreground })
+            v.text_untrusted(if real { address(b) } else { "" }, width: .FillWeight(5), foreground: th.quiet.foreground)
+            v.text_untrusted(b.word("proxyjump").replace(",", " > "), width: .FillWeight(3), foreground: th.warn.foreground)
+            v.text_untrusted(std.text.join(["#$t" for t in sshconf.split_tags(b.meta("tags"))], " "), width: .FillWeight(2), foreground: th.link.foreground)
+        }
+        v.on_click(.Host(i))
+    }
+}
+
+priv fn draw_details(s: App, mut v: tui.View<Msg>, width: tui.Sizing, height: tui.Sizing) {
+    let th = v.theme()
+    v.col(width: width, height: height, border: .Rounded, border_color: th.border, padding: .x(1), clip: true) { v =>
+        let .Some(r) = s.current() else { return }
+        let b = s.block(r)
+        v.text_untrusted(title_of(b), bold: true, foreground: th.title.foreground, width: .Fill)
+        let folder = s.tree.files[r.file].folder.clone()
+        v.text_untrusted(if folder.is_empty() { "~/.ssh/config" } else { folder }, foreground: th.quiet.foreground, width: .Fill)
+        let note = b.meta("note")
+        if !note.is_empty() { v.text_untrusted(note, foreground: th.text.foreground, width: .Fill, wrap: true) }
+        let jump = b.word("proxyjump")
+        if !jump.is_empty() && jump != "none" {
+            v.text_untrusted("you > ${jump.replace(",", " > ")} > ${b.aliases().get(0) ?? ""}", foreground: th.warn.foreground, width: .Fill, wrap: true)
+        }
+        for l in b.lines {
+            if l.name.is_empty() { continue }
+            v.row(width: .Fill, height: .fixed(1), gap: 1) { v =>
+                v.text_untrusted(l.name, width: .fixed(16), foreground: th.quiet.foreground)
+                v.text_untrusted(l.value, width: .Fill, foreground: th.text.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_delete(s: App, mut v: tui.View<Msg>) {
+    let .Some(r) = s.current() else { return }
+    tui.kit.modal(mut v, "delete", "Delete this host?", .{ width: .fixed(56) }) { v =>
+        v.text_untrusted(title_of(s.block(r)), bold: true)
+        v.text_untrusted("from ${s.config_path(s.tree.files[r.file].path)}", width: .Fill)
+        v.text("The previous version stays beside it as a hidden .sshcm-bak file", width: .Fill, dim: true)
+    }
+}
+
+priv fn draw_new_folder(mut s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    tui.kit.modal(mut v, "new-folder", "New folder", .{ width: .fixed(56) }) { v =>
+        s.name.sync_scroll(std.num.min<u16>(room(v.width(), 4), 52), 1)
+        tui.text_input_themed(mut v, "name", mut s.name, "customers/acme/prod")
+        v.text("a/b/c makes all three levels", width: .Fill, dim: true)
+        // The modal covers the middle of the screen, so say what is wrong right here too.
+        if s.failed { v.text_untrusted(s.status, width: .Fill, wrap: true, foreground: th.warn.foreground) }
+    }
+}
+
+// ---- form
+
+priv enum FormLine { Title { text: str }, Row { at: u64 } }
+
+/// The rows with a heading above each group.
+priv fn form_lines(f: Form, fields: [Field]) -> Vec<FormLine> {
+    let out: Vec<FormLine> = []
+    let group = ""
+    for i in 0..fields.len() {
+        let g = f.group_of(fields[i])
+        if g != group { out.push(.Title(g.clone())) }
+        group = g
+        out.push(.Row(i))
+    }
+    out
+}
+
+priv fn draw_form(mut s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let fields = s.form.fields()
+    let lines = form_lines(s.form, fields)
+    let rows = if v.height() > 7 { (v.height() - 6).to_u64() } else { 1 }
+    let title = if s.form.original is .None { "New host" } else if s.form.dirty { "Edit host (not saved)" } else { "Edit host" }
+    // Long names need room, but not at the cost of the values.
+    let name_width: u16 = if v.width() >= 100 { 36 } else if v.width() >= 60 { 28 } else { 18 }
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 1, background: th.raised) { v =>
+        if s.form.find is .Some(_) {
+            let find = std.mem.take(mut s.form.find) ?? tui.TextInputState.single_line()
+            v.text("Find option", width: .fixed(12), bold: true, foreground: th.accent.foreground)
+            find.sync_scroll(room(v.width(), 16), 1)
+            tui.text_input_themed(mut v, "find", mut find, "keepalive, compression, x11 ...")
+            s.form.find = .Some(move find)
+        } else {
+            v.text(title, bold: true, foreground: th.accent.foreground)
+        }
+    }
+    v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(1), clip: true) { v =>
+        // Keep the selection in the middle, so the rows after it show too.
+        let line = lines.find_index({ l => l is .Row(at) && at == s.form.sel }) ?? 0
+        let (from, to) = window(std.num.min<u64>(line + rows / 2, lines.len() - 1), lines.len(), rows)
+        let input_width = room(v.width(), name_width + 8)
+        for n in from..to {
+            v.indexed(n) { v =>
+                match lines[n] {
+                    .Title(text) => v.text(text, height: .fixed(1), bold: true, foreground: th.quiet.foreground),
+                    .Row(i) => {
+                        let on = i == s.form.sel
+                        let x = fields[i]
+                        let value = if x is .Folder && s.form.folder.is_empty() { "~/.ssh/config" } else { s.form.value_of(x) }
+                        v.row_keyed("field", width: .Fill, height: .fixed(1), gap: 1, selected: on, background: if on { th.selected } else { th.base }) { v =>
+                            v.text_untrusted("  ${s.form.name_of(x)}", width: .fixed(name_width), bold: on || !value.is_empty(), foreground: if on { th.accent.foreground } else { th.quiet.foreground })
+                            if on && s.form.input is .Some(_) {
+                                let input = std.mem.take(mut s.form.input) ?? tui.TextInputState.single_line()
+                                input.sync_scroll(input_width, 1)
+                                tui.text_input_themed(mut v, "input", mut input, s.form.hint_of(x))
+                                s.form.input = .Some(move input)
+                            } else if value.is_empty() {
+                                v.text(if on { s.form.hint_of(x) } else { "-" }, width: .Fill, foreground: th.faint.foreground)
+                            } else {
+                                v.text_untrusted(value, width: .Fill, foreground: th.text.foreground)
+                            }
+                        }
+                        v.on_click(.Field(i))
+                    },
+                }
+            }
+        }
+    }
+}
+
+// ---- picker
+
+priv fn draw_picker(mut s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let title = match s.picker.kind {
+        .Key => "Which key should ssh use?",
+        .Jump => "Jump hosts, in the order you go through them",
+        .Folder | .Move => "Which folder?",
+    }
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: th.raised) { v =>
+        v.text(title, bold: true, foreground: th.accent.foreground)
+        if s.picker.kind is .Key {
+            v.text(match s.keys.agent {
+                .Ready => "watching your agent, new keys show up by themselves",
+                .Empty => "your agent holds no keys yet; ssh-add one and it shows up here",
+                .Unreachable => "no agent reachable, showing only key files",
+            }, foreground: if s.keys.agent is .Ready { th.ok.foreground } else { th.warn.foreground })
+        }
+    }
+    let chain = ""
+    if s.picker.kind is .Jump {
+        chain.push("you > ")
+        for h in s.picker.chain { chain.push("$h > ") }
+        chain.push("this host")
+    }
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { v => v.text_untrusted(chain, width: .Fill, foreground: th.warn.foreground) }
+    v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border_focus, padding: .x(1), clip: true) { v =>
+        s.picker.input.sync_scroll(room(v.width(), 6), 1)
+        tui.text_input_themed(mut v, "filter", mut s.picker.input, "type to filter")
+        let rows = if v.height() > 9 { (v.height() - 8).to_u64() } else { 1 }
+        let (from, to) = window(s.picker.sel, s.picker.shown.len(), rows)
+        for i in from..to {
+            let item = s.picker.items[s.picker.shown[i]]
+            let on = i == s.picker.sel
+            let mark = match s.picker.chain.find_index({ h => h == item.value }) { .Some(n) => "${n + 1}", .None => " " }
+            v.indexed(i) { v =>
+                v.row_keyed("item", width: .Fill, height: .fixed(1), gap: 1, selected: on, background: if on { th.selected } else { th.base }) { v =>
+                    v.text(mark, width: .fixed(2), bold: true, foreground: th.warn.foreground)
+                    v.text_untrusted(item.label, width: .FillWeight(2), bold: on, foreground: th.text.foreground)
+                    v.text_untrusted(item.detail, width: .FillWeight(3), foreground: th.quiet.foreground)
+                }
+                v.on_click(.Pick(i))
+            }
+        }
+    }
+}
+
+priv fn draw_text(s: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1), background: th.raised) { v =>
+        v.text("What ssh makes of it (ssh -G)", bold: true, foreground: th.accent.foreground)
+    }
+    v.col(width: .Fill, height: .Fill, border: .Rounded, border_color: th.border, padding: .x(1), clip: true) { v =>
+        for i in s.text_at..std.num.min<u64>(s.text.len(), s.text_at + v.height().to_u64()) {
+            v.text_untrusted(s.text[i], width: .Fill, foreground: th.text.foreground)
+        }
+    }
+}

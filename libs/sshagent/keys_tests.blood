@@ -1,0 +1,31 @@
+namespace sshagent
+
+const PUB: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@my laptop"
+
+test "parses keys and matches GitHub's published fingerprint" {
+    let .Some(k) = parse_key(PUB) else { assert false; return }
+    assert k.comment == "me@my laptop" && k.short_algo() == "ed25519"
+    // docs.github.com, "GitHub's SSH key fingerprints"
+    assert fingerprint(k.blob) == "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+    for bad in ["", "The agent has no identities.", "ssh-rsa", "ssh-rsa !!!!!!!!!!!!!!!!!!!!", "-----BEGIN OPENSSH PRIVATE KEY-----"] {
+        assert parse_key(bad) is .None
+    }
+}
+
+test "lists files, saves agent-only keys, and prefers a private key on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshagent")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let .Some(k) = parse_key(PUB) else { assert false; return }
+        let saved = identity_file(k, dir)?
+        assert saved.starts_with("$dir/agent-keys/me-my-laptop-") && saved.ends_with(".pub")
+        let got = list(dir, "$dir/no-agent", [])
+        assert got.agent is .Unreachable && got.keys.len() == 1 && got.keys[0].path == .Some(saved)
+        std.sys.write_text("$dir/id.pub", PUB)?
+        let both = list(dir, "$dir/no-agent", [])
+        assert both.keys.len() == 1 && identity_file(both.keys[0], dir)? == "$dir/id.pub"
+        std.sys.write_text("$dir/id", "private")?
+        assert identity_file(both.keys[0], dir)? == "$dir/id"
+    }
+}

@@ -1,0 +1,505 @@
+/// Keyboard and mouse input, and everything that writes to disk.
+namespace app
+
+priv fn key(ev: terminal.Event, code: u32) -> bool {
+    if tui.matches_chord(tui.chord(code, 0), ev) { return true }
+    // Which symbols need Shift depends on the keyboard: "/" is Shift+7 on a German one.
+    let symbol = code > ' ' && code <= '@'
+    symbol && (ev is .Key { code: typed, mods, .. } && typed == code && mods == terminal.MOD_SHIFT)
+}
+
+/// Shift, Ctrl and the other modifiers pressed by themselves, which the Kitty protocol reports.
+priv fn is_bare_modifier(code: u32) -> bool { (code >= 57358 && code <= 57360) || (code >= 57441 && code <= 57454) }
+
+priv fn ctrl(ev: terminal.Event, code: u32) -> bool { tui.matches_chord(tui.chord(code, terminal.MOD_CTRL), ev) }
+
+/// How far this event moves a selection: arrows, page keys, Home, End and the wheel.
+priv fn step(ev: terminal.Event) -> i64 {
+    if ev is .Mouse { kind, .. } {
+        return if kind == terminal.MOUSE_SCROLL_UP { -1 } else if kind == terminal.MOUSE_SCROLL_DOWN { 1 } else { 0 }
+    }
+    if key(ev, terminal.KEY_UP) { -1 }
+    else if key(ev, terminal.KEY_DOWN) { 1 }
+    else if key(ev, terminal.KEY_PAGE_UP) { -10 }
+    else if key(ev, terminal.KEY_PAGE_DOWN) { 10 }
+    else if key(ev, terminal.KEY_HOME) { -1_000_000 }
+    else if key(ev, terminal.KEY_END) { 1_000_000 }
+    else { 0 }
+}
+
+priv fn moved(at: u64, by: i64, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    std.num.clamp<i64>(at.to_i64() + by, 0, len.to_i64() - 1).to_u64()
+}
+
+/// Feeds a key or a paste to a text field.
+priv fn feed(mut input: tui.TextInputState, ev: terminal.Event, rx: [u8]) -> tui.InputAction {
+    match ev {
+        .Key { code, mods, kind, .. } => input.handle_key(tui.KeyEvent { code, mods, kind }),
+        .Paste { span } => {
+            let from = span.off.to_u64()
+            let _ = input.paste(std.text.from_utf8_lossy(rx[from..from + span.len.to_u64()]))
+            .Changed
+        },
+        _ => .None,
+    }
+}
+
+pub fn App.on_event(mut s: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if ev is .Key { code, kind, .. } { if kind == terminal.KEY_RELEASE || is_bare_modifier(code) { return .None } }
+    if ctrl(ev, 'c') { return .Quit }
+    let is_input = match ev {
+        .Key { .. } | .Paste { .. } => true,
+        .Mouse { kind, .. } => kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN,
+        _ => false,
+    }
+    if !is_input { return .None }
+    if !(ev is .Mouse { .. }) { s.say("") }
+    match s.screen {
+        .List => s.on_list(ev, rx),
+        .Form => s.on_form(ev, rx),
+        .Pick => s.on_pick(ev, rx),
+        .Delete => s.on_delete(ev),
+        .NewFolder => s.on_new_folder(ev, rx),
+        .Text => {
+            let by = step(ev)
+            if by != 0 { s.text_at = moved(s.text_at, by, s.text.len()) } else { s.screen = .List }
+            .Redraw
+        },
+    }
+}
+
+pub fn App.on_msg(mut s: App, move msg: Msg) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .Host { at } => {
+            s.on_folders = false
+            s.sel = at
+            .Redraw
+        },
+        .Folder { at } => {
+            s.folder = at
+            s.sel = 0
+            s.filter()
+            .Redraw
+        },
+        .Field { at } => {
+            if s.form.input is .Some(_) { return .None }
+            if s.form.find is .Some(_) {
+                let fields = s.form.fields()
+                s.form.found(fields[moved(at, 0, fields.len())])
+                return .Redraw
+            }
+            if s.form.sel == at { s.activate() } else { s.form.sel = at }
+            .Redraw
+        },
+        .Pick { at } => {
+            if s.picker.sel == at { return s.pick(s.picker.kind is .Jump) }
+            s.picker.sel = at
+            .Redraw
+        },
+        .Keys { keys } => s.set_keys(move keys),
+    }
+}
+
+priv fn App.on_list(mut s: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if s.searching {
+        match feed(mut s.search, ev, rx) {
+            .Changed => {
+                s.sel = 0
+                s.filter()
+                return .Redraw
+            },
+            .Cancel => {
+                s.search.clear()
+                s.searching = false
+                s.filter()
+                return .Redraw
+            },
+            // Enter goes on to connect to the selected host.
+            .Submit => {
+                s.searching = false
+                s.on_folders = false
+            },
+            .None => {
+                if key(ev, terminal.KEY_TAB) { s.searching = false }
+                if step(ev) == 0 { return .Redraw }
+            },
+        }
+    }
+    let by = step(ev)
+    if by != 0 {
+        if s.on_folders && !s.searching {
+            s.folder = moved(s.folder, by, s.folders.len())
+            s.sel = 0
+            s.filter()
+        } else {
+            s.sel = moved(s.sel, by, s.rows.len())
+        }
+        return .Redraw
+    }
+    if key(ev, 'q') { return .Quit }
+    if key(ev, '/') { s.searching = true }
+    else if key(ev, terminal.KEY_ESCAPE) {
+        s.search.clear()
+        s.filter()
+    }
+    else if key(ev, terminal.KEY_TAB) { s.on_folders = !s.on_folders }
+    else if key(ev, terminal.KEY_LEFT) { s.on_folders = true }
+    else if key(ev, terminal.KEY_RIGHT) { s.on_folders = false }
+    else if key(ev, 'n') { s.new_form(.None) }
+    else if key(ev, 'f') {
+        s.name.clear()
+        s.screen = .NewFolder
+    }
+    else if key(ev, 'r') { s.reload("Reloaded") }
+    else {
+        let .Some(r) = s.current() else { return .Redraw }
+        let b = s.block(r)
+        let alias = b.aliases().get(0) ?? ""
+        if key(ev, terminal.KEY_ENTER) {
+            if s.on_folders {
+                s.on_folders = false
+            } else if alias.is_empty() {
+                s.complain("This entry is a pattern, so there is no single host to connect to")
+            } else {
+                s.leave = .Some(.Ssh { alias })
+                return .Quit
+            }
+        }
+        else if key(ev, 'e') { s.open_form(r) }
+        else if key(ev, 'c') && b.kind is .Host { s.new_form(.Some(r)) }
+        else if key(ev, 'd') && !(b.kind is .Global) { s.screen = .Delete }
+        else if key(ev, 'm') && !(b.kind is .Global) {
+            s.open_form(r)
+            s.open_picker(.Move)
+        }
+        else if key(ev, 'o') {
+            s.leave = .Some(.Edit { path: s.tree.files[r.file].path.clone(), line: line_of(s.tree.files[r.file].blocks, r.block) })
+            return .Quit
+        }
+        else if key(ev, 'i') { s.show_resolved(alias) }
+    }
+    .Redraw
+}
+
+priv fn line_of(blocks: Vec<sshconf.Block>, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..at {
+        n += blocks[i].lead.len() + blocks[i].lines.len() + (if blocks[i].kind is .Global { 0u64 } else { 1u64 })
+    }
+    n + blocks[at].lead.len()
+}
+
+priv fn App.show_resolved(mut s: App, alias: str) needs { std.sys.Process } {
+    if alias.is_empty() { return s.complain("This entry is a pattern, so ssh can't resolve it on its own") }
+    let cmd = std.sys.command("ssh")
+    cmd.args = ["-G", "-F", s.tree.files[0].path.clone(), "--", alias.clone()]
+    cmd.timeout_ns = 10_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return s.complain("Couldn't run ssh") }
+    s.text = if out.status == .Code(0) { out.stdout.lines() } else { out.stderr.lines() }
+    s.text_at = 0
+    s.screen = .Text
+}
+
+priv fn App.on_delete(mut s: App, ev: terminal.Event) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if key(ev, 'y') {
+        if s.current() is .Some(r) {
+            let name = title_of(s.block(r))
+            let _ = sshconf.remove_block(mut s.tree.files[r.file].blocks, r.block, true)
+            if s.commit([r.file], "localhost") { s.say("Deleted $name") }
+        }
+        s.screen = .List
+    } else if key(ev, 'n') || key(ev, terminal.KEY_ESCAPE) || key(ev, 'q') {
+        s.screen = .List
+    }
+    .Redraw
+}
+
+priv fn App.on_new_folder(mut s: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    match feed(mut s.name, ev, rx) {
+        .Submit => s.make_folder(s.name.text().trim()),
+        .Cancel => s.screen = .List,
+        _ => (),
+    }
+    .Redraw
+}
+
+/// Makes `path` and each folder above it, so `a/b/c` is three folders.
+priv fn App.make_folder(mut s: App, path: str) needs { std.sys.Fs, std.sys.Process } {
+    let made: Vec<u64> = []
+    try {
+        sshconf.check_folder(path)?
+        let parts = path.split("/")
+        for n in 1..=parts.len() {
+            let at = s.tree.folder(std.text.join(parts.slice(0, n), "/"))?
+            if !s.tree.files[at].on_disk { made.push(at) }
+        }
+    } catch {
+        sshconf.Invalid { reason } => return s.complain(reason),
+    }
+    if made.is_empty() { return s.complain("$path already exists") }
+    if !s.commit(made, "localhost") { return }
+    s.screen = .List
+    for i in 0..s.folders.len() {
+        if s.folders[i].folder == .Named(path.clone()) { s.folder = i }
+    }
+    s.on_folders = true
+    s.sel = 0
+    s.filter()
+    s.say("Made $path. Press n to add a host to it")
+}
+
+pub fn App.reload(mut s: App, note: str) needs { std.sys.Fs } {
+    try {
+        s.tree = sshconf.load(s.tree.dir, s.tree.home, s.tree.env)?
+        s.say(note)
+    } catch {
+        std.sys.IoError { path, .. } => s.complain("Can't read $path"),
+        std.Malformed { .. } => s.complain("A config file is not UTF-8 text"),
+    }
+    s.refresh()
+}
+
+/// Writes the changed files. On failure the disk is as it was, and so is `tree` after a reload.
+priv fn App.commit(mut s: App, changed: Vec<u64>, probe: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let problem = try {
+        let saved = s.tree.commit(changed, probe)?
+        s.refresh()
+        match saved {
+            .Plain => s.say("Saved"),
+            .Included => s.say("Saved, and added an Include line for it to the main config"),
+            .Unread => s.complain("Saved, but no Include in your config reaches this file, so ssh doesn't read it"),
+        }
+        return true
+    } catch {
+        sshconf.CommitError.Stale { path } => "$path changed on disk, so nothing was saved. Try again",
+        sshconf.CommitError.Rejected { reason } => "Not saved, ssh says: ${(reason.lines().get(0) ?? "").replace("${s.tree.dir}/", "")}",
+        sshconf.CommitError.Io { reason } => "Not saved. $reason",
+    }
+    s.reload("")
+    s.complain(problem)
+    false
+}
+
+// ---- form
+
+priv fn App.on_form(mut s: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    let fields = s.form.fields()
+    let here = fields[moved(s.form.sel, 0, fields.len())]
+    if s.form.input is .Some(_) {
+        let input = std.mem.take(mut s.form.input) ?? tui.TextInputState.single_line()
+        match feed(mut input, ev, rx) {
+            .Submit => s.form.set(here, input.text().trim()),
+            .Cancel => (),
+            _ => s.form.input = .Some(move input),
+        }
+        return .Redraw
+    }
+    if s.form.find is .Some(_) {
+        let by = step(ev)
+        if by != 0 {
+            s.form.sel = moved(s.form.sel, by, fields.len())
+            return .Redraw
+        }
+        let find = std.mem.take(mut s.form.find) ?? tui.TextInputState.single_line()
+        match feed(mut find, ev, rx) {
+            .Submit | .Cancel => s.form.found(here),
+            .Changed => {
+                s.form.find = .Some(move find)
+                s.form.sel = 0
+            },
+            .None => s.form.find = .Some(move find),
+        }
+        return .Redraw
+    }
+    let leaving = s.form.leaving
+    s.form.leaving = false
+    let by = step(ev)
+    if by != 0 { s.form.sel = moved(s.form.sel, by, fields.len()) }
+    else if key(ev, terminal.KEY_ENTER) || key(ev, ' ') { s.activate() }
+    else if key(ev, 't') && !(here is .Folder) { s.type_value(here) }
+    else if key(ev, '/') {
+        s.form.find = .Some(tui.TextInputState.single_line())
+        s.form.sel = 0
+    }
+    else if key(ev, 'x') || key(ev, terminal.KEY_DELETE) || key(ev, terminal.KEY_BACKSPACE) { s.form.set(here, "") }
+    else if key(ev, 's') || ctrl(ev, 's') { let _ = s.save() }
+    else if key(ev, terminal.KEY_ESCAPE) || key(ev, 'q') {
+        if s.form.dirty && !leaving {
+            s.form.leaving = true
+            s.complain("Not saved yet. Esc again drops the changes, s saves them")
+        } else {
+            s.screen = .List
+        }
+    }
+    .Redraw
+}
+
+priv fn App.type_value(mut s: App, x: Field) {
+    s.form.input = .Some(tui.TextInputState.single_line().with_text(s.form.value_of(x)))
+}
+
+/// Enter on a field: opens its picker, steps to its next choice, or starts typing.
+priv fn App.activate(mut s: App) {
+    let fields = s.form.fields()
+    let x = fields[moved(s.form.sel, 0, fields.len())]
+    let name = sshconf.lower(s.form.name_of(x))
+    if x is .Folder { s.open_picker(.Folder) }
+    else if name == "identityfile" { s.open_picker(.Key) }
+    else if name == "proxyjump" { s.open_picker(.Jump) }
+    else {
+        let choices = s.form.choices(x)
+        let now = s.form.value_of(x)
+        let at = choices.find_index({ c => sshconf.same_key(c, now) })
+        // A value that is none of the choices, such as a path or a time, is typed, not lost.
+        if choices.is_empty() || (at is .None && !now.is_empty()) { return s.type_value(x) }
+        let next = if at is .Some(i) { choices.get(i + 1) ?? "" } else { choices[0].clone() }
+        s.form.set(x, next)
+    }
+}
+
+/// Finds the host being edited, which a reload may have moved.
+priv fn App.locate(s: App) -> Option<Row> {
+    let .Some(want) = s.form.original else { return .None }
+    for f in 0..s.tree.files.len() {
+        if s.tree.files[f].path != s.form.path { continue }
+        for b in 0..s.tree.files[f].blocks.len() {
+            if s.tree.files[f].blocks[b] == want { return .Some(Row { file: f, block: b }) }
+        }
+    }
+    .None
+}
+
+priv fn App.save(mut s: App) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.form.unfinished() is .Some(gap) {
+        s.form.found(gap.0)
+        s.complain(gap.1)
+        return false
+    }
+    let old = s.locate()
+    if s.form.original is .Some(_) && old is .None {
+        s.complain("This host changed on disk since you opened it. Esc twice, then edit it again")
+        return false
+    }
+    let b = s.form.original.clone() ?? sshconf.Block.new_host()
+    let before = b.aliases()
+    try { b.apply(s.form.draft)? } catch {
+        sshconf.Invalid { reason } => {
+            s.complain(reason)
+            return false
+        },
+    }
+    for a in b.aliases() {
+        if before.contains(a) { continue }
+        if s.tree.find(a) is .Some(hit) {
+            let folder = s.tree.files[hit.0].folder.clone()
+            s.complain("'$a' already exists in ${if folder.is_empty() { "~/.ssh/config" } else { folder }}, and ssh only uses the first one")
+            return false
+        }
+    }
+    let to = try { s.tree.folder(s.form.folder)? } catch {
+        sshconf.Invalid { reason } => {
+            s.complain(reason)
+            return false
+        },
+    }
+    let changed: Vec<u64> = [to]
+    if old is .Some(r) && r.file == to {
+        s.tree.files[to].blocks[r.block] = b.clone()
+    } else {
+        if old is .Some(r) {
+            let _ = sshconf.remove_block(mut s.tree.files[r.file].blocks, r.block, false)
+            changed.push(r.file)
+        }
+        sshconf.append_block(mut s.tree.files[to].blocks, b.clone())
+    }
+    let alias = b.aliases().get(0) ?? "localhost"
+    if !s.commit(changed, alias) { return false }
+    s.screen = .List
+    // Leave the saved host selected when the filter still shows it.
+    for i in 0..s.rows.len() {
+        if s.rows[i].file == to && s.block(s.rows[i]).head == b.head { s.sel = i }
+    }
+    true
+}
+
+// ---- picker
+
+priv fn App.close_picker(mut s: App) {
+    s.watch = .None
+    s.screen = if s.picker.kind is .Move { .List } else { .Form }
+}
+
+priv fn App.on_pick(mut s: App, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    let by = step(ev)
+    if by != 0 {
+        s.picker.sel = moved(s.picker.sel, by, s.picker.shown.len())
+        return .Redraw
+    }
+    if s.picker.kind is .Jump && key(ev, ' ') { return s.pick(true) }
+    match feed(mut s.picker.input, ev, rx) {
+        .Submit => return s.pick(false),
+        .Cancel => s.close_picker(),
+        .Changed => {
+            s.picker.sel = 0
+            s.picker.refilter()
+        },
+        .None => (),
+    }
+    .Redraw
+}
+
+/// Takes the highlighted item. For jump hosts, `toggle` adds or removes it and stays open.
+priv fn App.pick(mut s: App, toggle: bool) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    let at = s.picker.shown.get_cloned(s.picker.sel)
+    // A jump host that is not in the list, such as root@10.0.0.1:2222, is taken as typed.
+    let value = match at { .Some(i) => s.picker.items[i].value.clone(), .None => s.picker.input.text().trim() }
+    let fields = s.form.fields()
+    let here = fields[moved(s.form.sel, 0, fields.len())]
+    match s.picker.kind {
+        .Jump => {
+            if toggle {
+                if value.is_empty() { return .None }
+                let was = s.picker.chain.index_of(value) catch { std.NotFound => s.picker.chain.len() }
+                if was < s.picker.chain.len() { let _ = s.picker.chain.remove(was) ?? "" } else { s.picker.chain.push(value) }
+                s.picker.input.clear()
+                s.picker.refilter()
+                return .Redraw
+            }
+            // Text still in the filter is a host the user meant to add.
+            if !s.picker.input.text().trim().is_empty() && !s.picker.chain.contains(value) { s.picker.chain.push(value) }
+            // Unchanged leaves the option as written: "none" and comments mean something.
+            if s.picker.chain != s.picker.start { s.form.set(here, std.text.join(s.picker.chain, ",")) }
+        },
+        .Key => {
+            if at is .None { return .None }
+            if value.is_empty() {
+                s.form.set(here, "")
+                if s.form.option("IdentityFile").is_empty() { s.form.set_option("IdentitiesOnly", "") }
+            } else {
+                for k in s.keys.keys {
+                    if k.blob != value { continue }
+                    let path = sshagent.identity_file(k, s.tree.dir) catch { sshagent.SaveError { reason } => {
+                        s.complain(reason)
+                        return .Redraw
+                    } }
+                    s.form.set(here, s.config_path(path))
+                    // Without this ssh would still offer every other agent key first.
+                    s.form.set_option("IdentitiesOnly", "yes")
+                    break
+                }
+            }
+        },
+        .Folder | .Move => {
+            s.form.set(.Folder, value)
+            if s.picker.kind is .Move {
+                s.close_picker()
+                let _ = s.save()
+                s.screen = .List
+                return .Redraw
+            }
+        },
+    }
+    s.close_picker()
+    .Redraw
+}

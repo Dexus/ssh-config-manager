@@ -1,0 +1,323 @@
+/// Lossless `ssh_config` model: `render(parse(text)) == text`, and edits touch only the lines
+/// they change.
+namespace sshconf
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Global, Host, Match }
+
+/// One source line. `name` is the keyword as written and `value` the rest; both are empty for
+/// blanks and comments.
+@derive(Eq)
+pub struct Line { pub raw: str, pub name: str, pub value: str }
+
+/// A `Host` or `Match` section, or the options above the first one (`Global`).
+/// `lead` holds the unindented comments directly above the section header.
+@derive(Eq)
+pub struct Block { pub kind: Kind, pub lead: Vec<str>, pub head: Line, pub lines: Vec<Line> }
+
+/// One editable option; `line` is where it stands in `Block.lines`, or `.None` for a new one.
+@derive(Eq)
+pub struct Opt { pub name: str, pub value: str, pub line: Option<u64> }
+
+/// The editable content of a block. `head` is what follows `Host` or `Match`.
+@derive(Eq)
+pub struct Draft { pub kind: Kind, pub head: str, pub tags: str, pub note: str, pub opts: Vec<Opt> }
+
+@derive(Eq, Show)
+pub struct Invalid { pub reason: str }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+pub fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+pub fn same_key(a: str, b: str) -> bool { lower(a) == lower(b) }
+
+pub fn parse_line(raw: str) -> Line {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("#") {
+        return Line { raw: raw.clone(), name: "", value: "" }
+    }
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && !is_space(t.byte(i)) && t.byte(i) != '=' { i += 1 }
+    let name = t[0..i].clone()
+    while i < n && is_space(t.byte(i)) { i += 1 }
+    if i < n && t.byte(i) == '=' { i += 1 }
+    Line { raw: raw.clone(), name, value: t[i..n].trim() }
+}
+
+pub fn parse(text: str) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let cur = Block { kind: .Global, lead: [], head: parse_line(""), lines: [] }
+    for raw in text.split("\n") {
+        let line = parse_line(raw)
+        let key = lower(line.name)
+        if key != "host" && key != "match" {
+            cur.lines.push(move line)
+            continue
+        }
+        let from = cur.lines.len()
+        while from > 0 && cur.lines[from - 1].raw.starts_with("#") { from -= 1 }
+        let lead = [cur.lines[i].raw.clone() for i in from..cur.lines.len()]
+        cur.lines = cur.lines.slice(0, from)
+        blocks.push(move cur)
+        cur = Block { kind: if key == "host" { .Host } else { .Match }, lead: move lead, head: move line, lines: [] }
+    }
+    blocks.push(move cur)
+    blocks
+}
+
+pub fn render(blocks: Vec<Block>) -> str {
+    let out: Vec<str> = []
+    for b in blocks {
+        for l in b.lead { out.push(l.clone()) }
+        if !(b.kind is .Global) { out.push(b.head.raw.clone()) }
+        for l in b.lines { out.push(l.raw.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Splits a value into words the way ssh does: single or double quotes, `\\`, `\"` and `\'`
+/// anywhere, `\ ` outside quotes, and a trailing `# comment`.
+pub fn words(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
+        if is_space(value.byte(i)) {
+            i += 1
+            continue
+        }
+        if value.byte(i) == '#' { break }
+        let word = ""
+        // The quote character we are inside of, or 0.
+        let quote: u8 = 0
+        let start = i
+        while i < n && (quote != 0 || !is_space(value.byte(i))) {
+            let c = value.byte(i)
+            if c == '\\' && i + 1 < n {
+                let d = value.byte(i + 1)
+                if d == '"' || d == '\'' || d == '\\' || (d == ' ' && quote == 0) {
+                    word.push(value[start..i])
+                    start = i + 1
+                    i += 1
+                }
+            } else if (quote == 0 && (c == '"' || c == '\'')) || (quote != 0 && c == quote) {
+                word.push(value[start..i])
+                quote = if quote == 0 { c } else { 0 }
+                start = i + 1
+            }
+            i += 1
+        }
+        word.push(value[start..i])
+        out.push(move word)
+    }
+    out
+}
+
+/// The raw value of the first `key` option, or `""`. ssh also uses the first one it meets.
+pub fn Block.get(b: Block, key: str) -> str {
+    for l in b.lines {
+        if same_key(l.name, key) { return l.value.clone() }
+    }
+    ""
+}
+
+/// The first word of the first `key` option, unquoted, or `""`.
+pub fn Block.word(b: Block, key: str) -> str { words(b.get(key)).get(0) ?? "" }
+
+pub fn Block.has_options(b: Block) -> bool {
+    for l in b.lines {
+        if !l.name.is_empty() { return true }
+    }
+    false
+}
+
+/// Every plain name in the `Host` line: no wildcards, no negations.
+pub fn Block.aliases(b: Block) -> Vec<str> {
+    if !(b.kind is .Host) { return [] }
+    [w.clone() for w in words(b.head.value) if !w.contains("*") && !w.contains("?") && !w.starts_with("!")]
+}
+
+priv fn meta_value(raw: str, key: str) -> Option<str> {
+    let t = raw.trim()
+    if !t.starts_with("#") { return .None }
+    let body = t[1..t.len()].trim()
+    let want = "$key:"
+    if !lower(body).starts_with(want) { return .None }
+    .Some(body[want.len()..body.len()].trim())
+}
+
+/// A `# key: value` comment inside the block, such as `# tags: prod, web`.
+pub fn Block.meta(b: Block, key: str) -> str {
+    for l in b.lines {
+        if meta_value(l.raw, key) is .Some(v) { return v.clone() }
+    }
+    ""
+}
+
+/// The tags in `s`, separated by commas or spaces, without a `#` typed in front.
+pub fn split_tags(s: str) -> Vec<str> {
+    let bare = [if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() } for t in s.replace(",", " ").split(" ")]
+    [t.trim() for t in bare if !t.trim().is_empty()]
+}
+
+pub fn Block.new_host() -> Block {
+    Block { kind: .Host, lead: [], head: parse_line("Host "), lines: [parse_line("")] }
+}
+
+pub fn Block.draft(b: Block) -> Draft {
+    let opts: Vec<Opt> = []
+    for i in 0..b.lines.len() {
+        let l = b.lines[i]
+        if !l.name.is_empty() { opts.push(Opt { name: l.name.clone(), value: l.value.clone(), line: .Some(i) }) }
+    }
+    Draft { kind: b.kind, head: b.head.value.clone(), tags: b.meta("tags"), note: b.meta("note"), opts }
+}
+
+priv fn one_line(what: str, s: str) fails { Invalid } {
+    if s.contains("\n") || s.contains("\r") { fail Invalid { reason: "$what must fit on one line" } }
+}
+
+priv fn indent_of(b: Block) -> str {
+    for l in b.lines {
+        if l.name.is_empty() { continue }
+        let i: u64 = 0
+        while i < l.raw.len() && (l.raw.byte(i) == ' ' || l.raw.byte(i) == '\t') { i += 1 }
+        return l.raw[0..i].clone()
+    }
+    if b.kind is .Global { "" } else { "    " }
+}
+
+priv fn set_meta(mut b: Block, key: str, value: str, indent: str) {
+    let text = if value.trim().is_empty() { "" } else { "$indent# $key: ${value.trim()}" }
+    for i in 0..b.lines.len() {
+        if meta_value(b.lines[i].raw, key) is .Some(old) {
+            if old == value.trim() { return }
+            let rest = b.lines.slice(i + 1, b.lines.len())
+            b.lines = b.lines.slice(0, i)
+            if !text.is_empty() { b.lines.push(parse_line(text)) }
+            for l in move rest { b.lines.push(l) }
+            return
+        }
+    }
+    if text.is_empty() { return }
+    // Tags open the block and the note follows them.
+    let after_tags = b.lines.len() > 0 && meta_value(b.lines[0].raw, "tags") is .Some(_)
+    let at: u64 = if key != "tags" && after_tags { 1 } else { 0 }
+    let rest = b.lines.slice(at, b.lines.len())
+    b.lines = b.lines.slice(0, at)
+    b.lines.push(parse_line(text))
+    for l in move rest { b.lines.push(l) }
+}
+
+/// Writes `d` back. Untouched options keep their exact line; an option with an empty value goes.
+pub fn Block.apply(mut b: Block, d: Draft) fails { Invalid } {
+    one_line("The host line", d.head)?
+    one_line("Tags", d.tags)?
+    one_line("The note", d.note)?
+    for o in d.opts {
+        one_line("An option name", o.name)?
+        one_line(o.name, o.value)?
+        let key = lower(o.name)
+        if key == "host" || key == "match" { fail Invalid { reason: "${o.name} starts a new section, so it can't be an option" } }
+        let probe = parse_line("${o.name} x")
+        if probe.name != o.name || probe.value != "x" { fail Invalid { reason: "'${o.name}' is not an option name" } }
+    }
+    if !(b.kind is .Global) {
+        if words(d.head).is_empty() { fail Invalid { reason: "A host needs at least one alias" } }
+        if d.head != b.head.value {
+            let word = if b.kind is .Match { "Match" } else { "Host" }
+            b.head = parse_line("$word ${d.head.trim()}")
+        }
+    }
+    let indent = indent_of(b)
+    let kept: Vec<Line> = []
+    let insert_at: u64 = 0
+    for i in 0..b.lines.len() {
+        let l = b.lines[i]
+        if l.name.is_empty() {
+            kept.push(l.clone())
+            if meta_value(l.raw, "tags") is .Some(_) { insert_at = kept.len() }
+            if meta_value(l.raw, "note") is .Some(_) { insert_at = kept.len() }
+            continue
+        }
+        for o in d.opts {
+            if o.line != .Some(i) || o.value.trim().is_empty() { continue }
+            if o.value == l.value && o.name == l.name {
+                kept.push(l.clone())
+            } else {
+                kept.push(parse_line("$indent${o.name} ${o.value.trim()}"))
+            }
+            insert_at = kept.len()
+        }
+    }
+    b.lines = kept.slice(0, insert_at)
+    for o in d.opts {
+        if o.line is .None && !o.value.trim().is_empty() {
+            b.lines.push(parse_line("$indent${o.name} ${o.value.trim()}"))
+        }
+    }
+    for i in insert_at..kept.len() { b.lines.push(kept[i].clone()) }
+    set_meta(mut b, "note", d.note, indent)
+    set_meta(mut b, "tags", d.tags, indent)
+}
+
+priv fn is_blank(l: Line) -> bool { l.raw.trim().is_empty() }
+
+/// Whether the block can apply to more than the names it lists.
+priv fn Block.is_broad(b: Block) -> bool {
+    b.kind is .Match || (b.kind is .Host && (b.head.value.contains("*") || b.head.value.contains("?")))
+}
+
+/// Adds `b`, set off by blank lines. ssh takes the first value it finds, so a plain host goes
+/// before the first `Host *` or `Match`, which would otherwise override it.
+pub fn append_block(mut blocks: Vec<Block>, move b: Block) {
+    while b.lines.len() > 0 && is_blank(b.lines[b.lines.len() - 1]) { b.lines.truncate(b.lines.len() - 1) }
+    b.lines.push(parse_line(""))
+    if render(blocks).trim().is_empty() {
+        blocks = parse("")
+        blocks[0].lines.clear()
+        blocks.push(move b)
+        return
+    }
+    let at = blocks.len()
+    if !b.is_broad() { at = blocks.find_index({ x => x.is_broad() }) ?? at }
+    let before = at - 1
+    let n = blocks[before].lines.len()
+    let starts_file = before == 0 && n == 0
+    if !starts_file && (n == 0 || !is_blank(blocks[before].lines[n - 1])) { blocks[before].lines.push(parse_line("")) }
+    let rest = blocks.slice(at, blocks.len())
+    blocks = blocks.slice(0, at)
+    blocks.push(move b)
+    for x in move rest { blocks.push(x) }
+}
+
+/// Takes block `at` out. Unindented comments after its last option are about something else, so
+/// they stay in the file. With `keep_lead`, so do the comments directly above it.
+pub fn remove_block(mut blocks: Vec<Block>, at: u64, keep_lead: bool) -> Block {
+    let gone = blocks[at].clone()
+    let end = gone.lines.len()
+    while end > 0 {
+        let l = gone.lines[end - 1]
+        let own = !l.name.is_empty() || (!is_blank(l) && !l.raw.starts_with("#"))
+            || meta_value(l.raw, "tags") is .Some(_) || meta_value(l.raw, "note") is .Some(_)
+        if own { break }
+        end -= 1
+    }
+    let stay: Vec<Line> = []
+    if keep_lead && !gone.lead.is_empty() {
+        for l in gone.lead { stay.push(parse_line(l)) }
+        stay.push(parse_line(""))
+    }
+    let tail = gone.lines.slice(end, gone.lines.len())
+    if tail.find_index({ l => !is_blank(l) }) is .Some(first) {
+        for i in first..tail.len() { stay.push(tail[i].clone()) }
+    }
+    gone.lines = gone.lines.slice(0, end)
+    let rest = blocks.slice(at + 1, blocks.len())
+    blocks = blocks.slice(0, at)
+    for l in move stay { blocks[at - 1].lines.push(l) }
+    for b in move rest { blocks.push(b) }
+    gone
+}

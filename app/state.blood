@@ -1,0 +1,475 @@
+/// What the app shows and how it changes. Nothing here draws.
+namespace app
+
+@derive(Copy)
+pub enum Screen { List, Form, Pick, Delete, NewFolder, Text }
+
+pub enum Leave { Ssh { alias: str }, Edit { path: str, line: u64 } }
+
+@derive(Eq)
+pub enum Folder { All, Main, Named { name: str } }
+
+pub struct FolderRow { pub folder: Folder, pub label: str, pub count: u64 }
+
+@derive(Copy)
+pub struct Row { pub file: u64, pub block: u64 }
+
+/// One row of the form. `Opt` is an option the host has and `Unset` one it lacks. A forward is two
+/// rows: those two hold its port, `Target` and `UnsetTarget` where it leads.
+@derive(Eq, Copy)
+pub enum Field { Folder, Head, Tags, Note, Opt { at: u64 }, Target { at: u64 }, Unset { known: u64 }, UnsetTarget { known: u64 }, Add }
+
+/// The host being edited. `original` finds it again if the files were reloaded meanwhile;
+/// it is `.None` for a new host.
+pub struct Form {
+    pub path: str,
+    pub original: Option<sshconf.Block>,
+    pub folder: str,
+    pub draft: sshconf.Draft,
+    pub sel: u64,
+    pub input: Option<tui.TextInputState>,
+    /// While finding an option: the text so far, which narrows `fields`.
+    pub find: Option<tui.TextInputState>,
+    pub dirty: bool,
+    pub leaving: bool,
+}
+
+@derive(Eq, Copy)
+pub enum PickKind { Key, Jump, Folder, Move }
+
+pub struct Item { pub label: str, pub detail: str, pub value: str }
+
+pub struct Picker {
+    pub kind: PickKind,
+    pub input: tui.TextInputState,
+    pub items: Vec<Item>,
+    pub shown: Vec<u64>,
+    pub sel: u64,
+    /// The jump hosts so far, in the order ssh goes through them.
+    pub chain: Vec<str>,
+    /// `chain` when the picker opened.
+    pub start: Vec<str>,
+}
+
+pub enum Msg { Host { at: u64 }, Folder { at: u64 }, Field { at: u64 }, Pick { at: u64 }, Keys { keys: sshagent.Keys } }
+
+pub struct App {
+    pub tree: sshconf.Tree,
+    pub env: Vec<str>,
+    pub keys: sshagent.Keys,
+    pub folders: Vec<FolderRow>,
+    pub folder: u64,
+    pub on_folders: bool,
+    pub rows: Vec<Row>,
+    pub sel: u64,
+    pub search: tui.TextInputState,
+    pub searching: bool,
+    pub screen: Screen,
+    pub form: Form,
+    pub picker: Picker,
+    /// The folder name being typed.
+    pub name: tui.TextInputState,
+    pub text: Vec<str>,
+    pub text_at: u64,
+    pub status: str,
+    pub failed: bool,
+    pub leave: Option<Leave>,
+    /// `.Some(socket)` while the key picker is open: which agent to watch (`""` is the default).
+    pub watch: Option<str>,
+    /// The `watch` the watching task was last told about.
+    pub watched: Option<str>,
+}
+
+fn no_form() -> Form {
+    Form { path: "", original: .None, folder: "", draft: sshconf.Block.new_host().draft(), sel: 0, input: .None, find: .None, dirty: false, leaving: false }
+}
+
+priv fn no_picker() -> Picker {
+    Picker { kind: .Key, input: tui.TextInputState.single_line(), items: [], shown: [], sel: 0, chain: [], start: [] }
+}
+
+pub fn App.new(move tree: sshconf.Tree, move env: Vec<str>, query: str) -> App {
+    let s = App {
+        tree, env, keys: sshagent.Keys { agent: .Empty, keys: [] },
+        folders: [], folder: 0, on_folders: false, rows: [], sel: 0,
+        search: tui.TextInputState.single_line().with_text(query.clone()), searching: false,
+        screen: .List, form: no_form(), picker: no_picker(), name: tui.TextInputState.single_line(), text: [], text_at: 0,
+        status: "", failed: false, leave: .None, watch: .None, watched: .None,
+    }
+    s.refresh()
+    s
+}
+
+pub fn App.say(mut s: App, text: str) { s.status = text.clone(); s.failed = false }
+pub fn App.complain(mut s: App, text: str) { s.status = text.clone(); s.failed = true }
+
+/// Rebuilds the folder list and the hosts that match folder and search.
+pub fn App.refresh(mut s: App) {
+    let names: Vec<str> = []
+    for f in s.tree.files {
+        if f.folder.is_empty() { continue }
+        let parts = f.folder.split("/")
+        // A folder outside ~/.ssh is one absolute path, not a tree.
+        let first = if f.folder.starts_with("/") { parts.len() } else { 1 }
+        for n in first..=parts.len() {
+            let name = std.text.join(parts.slice(0, n), "/")
+            if !names.contains(name) { names.push(name) }
+        }
+    }
+    names.sort()
+    let current = if s.folder < s.folders.len() { s.folders[s.folder].folder.clone() } else { Folder.All }
+    let folders: Vec<FolderRow> = [
+        FolderRow { folder: .All, label: "All hosts", count: s.count(.All) },
+        FolderRow { folder: .Main, label: "~/.ssh/config", count: s.count(.Main) },
+    ]
+    for name in names {
+        let parts = name.split("/")
+        let absolute = name.starts_with("/")
+        let label = if absolute { name.clone() } else { "${"  ".repeat(parts.len() - 1)}${parts[parts.len() - 1]}" }
+        folders.push(FolderRow { folder: .Named(name.clone()), label, count: s.count(.Named(name.clone())) })
+    }
+    s.folder = 0
+    for i in 0..folders.len() {
+        if folders[i].folder == current { s.folder = i }
+    }
+    s.folders = move folders
+    s.filter()
+}
+
+pub fn in_folder(f: Folder, name: str) -> bool {
+    match f {
+        .All => true,
+        .Main => name.is_empty(),
+        .Named(want) => name == want || name.starts_with("$want/"),
+    }
+}
+
+priv fn shown_block(b: sshconf.Block) -> bool {
+    if !(b.kind is .Global) { return true }
+    for l in b.lines {
+        if !l.name.is_empty() && !sshconf.same_key(l.name, "include") { return true }
+    }
+    false
+}
+
+priv fn App.count(s: App, folder: Folder) -> u64 {
+    let n: u64 = 0
+    for f in s.tree.files {
+        if !in_folder(folder, f.folder) { continue }
+        for b in f.blocks { if b.kind is .Host { n += 1 } }
+    }
+    n
+}
+
+pub fn App.filter(mut s: App) {
+    let query = s.search.text()
+    let folder = s.folders[s.folder].folder.clone()
+    let rows: Vec<Row> = []
+    for f in 0..s.tree.files.len() {
+        if !in_folder(folder, s.tree.files[f].folder) { continue }
+        for b in 0..s.tree.files[f].blocks.len() {
+            let block = s.tree.files[f].blocks[b]
+            if shown_block(block) && sshconf.matches(block, s.tree.files[f].folder, query) { rows.push(Row { file: f, block: b }) }
+        }
+    }
+    s.rows = move rows
+    if s.sel >= s.rows.len() { s.sel = if s.rows.is_empty() { 0 } else { s.rows.len() - 1 } }
+}
+
+pub fn App.current(s: App) -> Option<Row> { s.rows.get_cloned(s.sel) }
+
+pub fn App.block(s: App, r: Row) -> sshconf.Block { s.tree.files[r.file].blocks[r.block].clone() }
+
+pub fn title_of(b: sshconf.Block) -> str {
+    match b.kind {
+        .Global => "(options for every host)",
+        .Match => "Match ${b.head.value}",
+        .Host => b.head.value.clone(),
+    }
+}
+
+/// `~/...` when `path` is under the home directory; quoted when ssh needs it.
+pub fn App.config_path(s: App, path: str) -> str {
+    let home = "${s.tree.home}/"
+    let p = if path.starts_with(home) { "~/${path[home.len()..path.len()]}" } else { path.clone() }
+    if p.contains(" ") { "\"$p\"" } else { p }
+}
+
+// ---- form
+
+pub fn Form.fields(f: Form) -> Vec<Field> {
+    let out: Vec<Field> = []
+    if !(f.draft.kind is .Global) {
+        out.push(.Folder)
+        out.push(.Head)
+        out.push(.Tags)
+        out.push(.Note)
+    }
+    for k in 0..KNOWN.len() {
+        let rows: u64 = 0
+        let empty = false
+        for i in 0..f.draft.opts.len() {
+            if sshconf.same_key(f.draft.opts[i].name, KNOWN[k].name) {
+                out.push(.Opt(i))
+                if has_target(KNOWN[k].name) { out.push(.Target(i)) }
+                rows += 1
+                if f.draft.opts[i].value.is_empty() { empty = true }
+            }
+        }
+        if rows == 0 || (!empty && REPEATS.find_index({ r => r == KNOWN[k].name }) is .Some(_)) {
+            out.push(.Unset(k))
+            if has_target(KNOWN[k].name) { out.push(.UnsetTarget(k)) }
+        }
+    }
+    for i in 0..f.draft.opts.len() {
+        if known_at(f.draft.opts[i].name) is .None { out.push(.Opt(i)) }
+    }
+    if f.find is .Some(typed) {
+        let want = sshconf.lower(typed.text().trim())
+        out.retain { x => sshconf.lower(f.name_of(x)).contains(want) || sshconf.lower(f.hint_of(x)).contains(want) }
+        if !out.is_empty() { return out }
+    }
+    out.push(.Add)
+    out
+}
+
+/// Ends finding with `x` selected among all the rows.
+pub fn Form.found(mut f: Form, x: Field) {
+    f.find = .None
+    f.sel = f.fields().index_of(x) catch { std.NotFound => 0 }
+}
+
+pub fn has_target(name: str) -> bool { sshconf.same_key(name, "LocalForward") || sshconf.same_key(name, "RemoteForward") }
+
+/// A forward's port and target as written, quotes included. Either may be empty.
+pub fn split_forward(value: str) -> (str, str) {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == '\\' { i += 1 }
+        else if quote != 0 { if c == quote { quote = 0 } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == ' ' || c == '\t' { return (value[0..i].clone(), value[i..value.len()].trim()) }
+        i += 1
+    }
+    (value.clone(), "")
+}
+
+/// The opposite of `split_forward`. A leading space marks a port that is still missing.
+priv fn join_forward(port: str, target: str) -> str { if target.is_empty() { port.clone() } else { "$port $target" } }
+
+/// The first forward missing a part ssh insists on, and what to tell the user.
+pub fn Form.unfinished(f: Form) -> Option<(Field, str)> {
+    for i in 0..f.draft.opts.len() {
+        let o = f.draft.opts[i]
+        if o.value.is_empty() || !has_target(o.name) { continue }
+        let (port, target) = split_forward(o.value)
+        if port.is_empty() { return .Some((.Opt(i), "${o.name} to $target needs a port")) }
+        // Without a target, RemoteForward is a SOCKS proxy.
+        if target.is_empty() && sshconf.same_key(o.name, "LocalForward") {
+            return .Some((.Target(i), "${o.name} $port needs a target, like localhost:80"))
+        }
+    }
+    .None
+}
+
+pub fn Form.known(f: Form, x: Field) -> Option<Known> {
+    let k = match x { .Opt(i) | .Target(i) => known_at(f.draft.opts[i].name)?, .Unset(k) | .UnsetTarget(k) => k, _ => return .None }
+    .Some(KNOWN[k].clone())
+}
+
+pub fn Form.group_of(f: Form, x: Field) -> str {
+    match x {
+        .Folder | .Head | .Tags | .Note => "Host",
+        _ => if f.known(x) is .Some(k) { k.group.clone() } else { "Not listed above" },
+    }
+}
+
+pub fn Form.hint_of(f: Form, x: Field) -> str {
+    match x {
+        .Folder => "enter picks or makes a folder",
+        .Head => "names you type after ssh, separated by spaces",
+        .Tags => "comma separated, search with #tag",
+        .Note => "",
+        .Add => "for an option not listed above: its name, then its value",
+        .Target(_) | .UnsetTarget(_) => if f.name_of(x).starts_with("Local") {
+            "localhost:80, as the server sees it"
+        } else {
+            "localhost:3000, as this machine sees it; empty makes a SOCKS proxy"
+        },
+        _ => if f.known(x) is .Some(k) { k.hint.clone() } else { "" },
+    }
+}
+
+priv fn port_label(name: str) -> str { if has_target(name) { "$name port" } else { name.clone() } }
+
+pub fn Form.name_of(f: Form, x: Field) -> str {
+    match x {
+        .Folder => "Folder",
+        .Head => if f.draft.kind is .Match { "Match" } else { "Aliases" },
+        .Tags => "Tags",
+        .Note => "Note",
+        .Opt(i) => port_label(f.draft.opts[i].name),
+        .Unset(k) => port_label(KNOWN[k].name),
+        .Target(i) => "${KNOWN[known_at(f.draft.opts[i].name) ?? 0].name} target",
+        .UnsetTarget(k) => "${KNOWN[k].name} target",
+        .Add => "Other option",
+    }
+}
+
+pub fn Form.value_of(f: Form, x: Field) -> str {
+    match x {
+        .Folder => f.folder.clone(),
+        .Head => f.draft.head.clone(),
+        .Tags => f.draft.tags.clone(),
+        .Note => f.draft.note.clone(),
+        .Opt(i) => if has_target(f.draft.opts[i].name) { split_forward(f.draft.opts[i].value).0 } else { f.draft.opts[i].value.clone() },
+        .Target(i) => split_forward(f.draft.opts[i].value).1,
+        .Unset(_) | .UnsetTarget(_) | .Add => "",
+    }
+}
+
+pub fn Form.set(mut f: Form, x: Field, value: str) {
+    if f.value_of(x) == value { return }
+    f.dirty = true
+    match x {
+        .Folder => f.folder = value.clone(),
+        .Head => f.draft.head = value.clone(),
+        .Tags => f.draft.tags = value.clone(),
+        .Note => f.draft.note = value.clone(),
+        .Opt(i) => f.draft.opts[i].value = if has_target(f.draft.opts[i].name) { join_forward(value, f.value_of(.Target(i))) } else { value.clone() },
+        .Target(i) => f.draft.opts[i].value = join_forward(f.value_of(.Opt(i)), value),
+        .UnsetTarget(k) => f.draft.opts.push(sshconf.Opt { name: KNOWN[k].name.clone(), value: join_forward("", value), line: .None }),
+        .Unset(k) => f.draft.opts.push(sshconf.Opt { name: KNOWN[k].name.clone(), value: value.clone(), line: .None }),
+        .Add => {
+            let l = sshconf.parse_line(value)
+            if !l.name.is_empty() { f.draft.opts.push(sshconf.Opt { name: l.name, value: l.value, line: .None }) }
+        },
+    }
+}
+
+/// Sets the first `name` option, adding it if there is none.
+pub fn Form.set_option(mut f: Form, name: str, value: str) {
+    for i in 0..f.draft.opts.len() {
+        if sshconf.same_key(f.draft.opts[i].name, name) { return f.set(.Opt(i), value) }
+    }
+    if value.is_empty() { return }
+    f.draft.opts.push(sshconf.Opt { name: name.clone(), value: value.clone(), line: .None })
+    f.dirty = true
+}
+
+/// The first `name` option that has a value, or `""`.
+pub fn Form.option(f: Form, name: str) -> str {
+    for o in f.draft.opts {
+        if sshconf.same_key(o.name, name) && !o.value.is_empty() { return o.value.clone() }
+    }
+    ""
+}
+
+/// The values Enter steps through, empty when the option is typed.
+pub fn Form.choices(f: Form, x: Field) -> Vec<str> {
+    if f.known(x) is .Some(k) { sshconf.words(k.choices) } else { [] }
+}
+
+pub fn App.open_form(mut s: App, r: Row) {
+    let b = s.block(r)
+    s.form = Form {
+        path: s.tree.files[r.file].path.clone(), folder: s.tree.files[r.file].folder.clone(),
+        draft: b.draft(), original: .Some(b), ..no_form()
+    }
+    s.screen = .Form
+}
+
+/// A new host in the folder on show, or a copy of `from`.
+pub fn App.new_form(mut s: App, from: Option<Row>) {
+    let folder = match s.folders[s.folder].folder { .Named(name) => name.clone(), _ => "" }
+    s.form = Form { folder, dirty: true, sel: 1, ..no_form() }
+    if from is .Some(r) {
+        let d = s.block(r).draft()
+        for o in mut d.opts { o.line = .None }
+        d.head = "${s.block(r).aliases().get(0) ?? "host"}-copy"
+        s.form.folder = s.tree.files[r.file].folder.clone()
+        s.form.draft = move d
+    }
+    s.screen = .Form
+}
+
+// ---- picker
+
+const NEW_FOLDER: str = "new folder"
+
+pub fn Picker.refilter(mut p: Picker) {
+    let typed = p.input.text().trim()
+    if p.kind is .Folder | .Move {
+        p.items.retain { i => i.detail != NEW_FOLDER }
+        let taken = false
+        for i in p.items { if i.label == typed { taken = true } }
+        if !typed.is_empty() && !taken { p.items.push(Item { label: typed.clone(), detail: NEW_FOLDER, value: typed.clone() }) }
+    }
+    let q = sshconf.lower(typed)
+    p.shown = [i for i in 0..p.items.len() if q.is_empty() || sshconf.lower("${p.items[i].label} ${p.items[i].detail}").contains(q)]
+    if p.sel >= p.shown.len() { p.sel = if p.shown.is_empty() { 0 } else { p.shown.len() - 1 } }
+}
+
+pub fn App.open_picker(mut s: App, kind: PickKind) {
+    s.picker = Picker { kind, ..no_picker() }
+    match kind {
+        .Key => {
+            s.watch = .Some(s.agent_socket())
+            s.key_items()
+        },
+        .Jump => {
+            let now = sshconf.words(s.form.option("ProxyJump")).get(0) ?? ""
+            if sshconf.lower(now) != "none" { s.picker.chain = [h.clone() for h in now.split(",") if !h.is_empty()] }
+            s.picker.start = s.picker.chain.clone()
+            let own = sshconf.words(s.form.draft.head)
+            for f in s.tree.files {
+                for b in f.blocks {
+                    let .Some(a) = b.aliases().get_cloned(0) else { continue }
+                    if own.contains(a) { continue }
+                    s.picker.items.push(Item { label: a.clone(), detail: "${b.word("hostname")}  ${f.folder}", value: a })
+                }
+            }
+        },
+        .Folder | .Move => {
+            for row in s.folders {
+                match row.folder {
+                    .All => (),
+                    .Main => s.picker.items.push(Item { label: "~/.ssh/config", detail: "no folder", value: "" }),
+                    .Named(name) => s.picker.items.push(Item { label: name.clone(), detail: "", value: name.clone() }),
+                }
+            }
+        },
+    }
+    s.picker.refilter()
+    s.screen = .Pick
+}
+
+/// The socket of the host's own `IdentityAgent`, or `""` for the default agent.
+priv fn App.agent_socket(s: App) -> str {
+    let v = sshconf.words(s.form.option("IdentityAgent")).get(0) ?? ""
+    if v == "SSH_AUTH_SOCK" || v == "none" || v.starts_with("$$") { "" } else { sshconf.expand_home(s.tree.home, v) }
+}
+
+priv fn App.key_items(mut s: App) {
+    let old = if s.picker.sel < s.picker.shown.len() { s.picker.items[s.picker.shown[s.picker.sel]].value.clone() } else { "" }
+    let items: Vec<Item> = [Item { label: "(any key)", detail: "let ssh try them all", value: "" }]
+    for k in s.keys.keys {
+        let where = if k.in_agent && k.path is .Some(_) { "agent + file" } else if k.in_agent { "agent" } else { "file only" }
+        let name = if !k.comment.is_empty() { k.comment.clone() } else { k.path.clone() ?? "no comment" }
+        items.push(Item { label: "$name", detail: "${k.short_algo()}  $where  ${sshagent.fingerprint(k.blob)}", value: k.blob.clone() })
+    }
+    s.picker.items = move items
+    s.picker.refilter()
+    for i in 0..s.picker.shown.len() {
+        if s.picker.items[s.picker.shown[i]].value == old { s.picker.sel = i }
+    }
+}
+
+pub fn App.set_keys(mut s: App, move keys: sshagent.Keys) -> tui.Action {
+    if keys == s.keys { return .None }
+    s.keys = move keys
+    if s.screen is .Pick && s.picker.kind is .Key { s.key_items() }
+    .Redraw
+}

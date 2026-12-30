@@ -1,0 +1,7 @@
+/// Lists the public keys an ssh-agent holds and the ones on disk.
+Package {
+    name: "sshagent"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: [.Env]
+}

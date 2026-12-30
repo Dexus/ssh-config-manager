@@ -1,0 +1,118 @@
+namespace sshagent
+
+/// A public key. `path` is its `.pub` file when there is one.
+@derive(Eq)
+pub struct Key { pub algo: str, pub blob: str, pub comment: str, pub in_agent: bool, pub path: Option<str> }
+
+@derive(Eq, Copy, Show)
+pub enum Agent { Ready, Empty, Unreachable }
+
+@derive(Eq)
+pub struct Keys { pub agent: Agent, pub keys: Vec<Key> }
+
+@derive(Eq, Show)
+pub struct SaveError { pub reason: str }
+
+/// Reads one `algo base64 comment` line, as in a `.pub` file or `ssh-add -L`.
+pub fn parse_key(line: str) -> Option<Key> {
+    let t = line.trim()
+    let parts = [p.clone() for p in t.split(" ") if !p.is_empty()]
+    if parts.len() < 2 { return .None }
+    let algo = parts[0].clone()
+    if !(algo.starts_with("ssh-") || algo.starts_with("ecdsa-") || algo.starts_with("sk-")) { return .None }
+    if parts[1].len() < 16 || fingerprint(parts[1]).is_empty() { return .None }
+    let comment = std.text.join(parts.slice(2, parts.len()), " ")
+    .Some(Key { algo, blob: parts[1].clone(), comment, in_agent: false, path: .None })
+}
+
+/// The `SHA256:...` form `ssh-add -l` prints, or `""` when `blob` is not base64.
+pub fn fingerprint(blob: str) -> str {
+    let raw = std.enc.base64_decode_vec(blob, .Standard) catch { std.Malformed { .. } => return "" }
+    let h = std.crypto.Sha256.new()
+    h.update(raw)
+    "SHA256:${std.enc.base64_str(h.finish(), .StandardNoPad)}"
+}
+
+pub fn Key.short_algo(k: Key) -> str {
+    k.algo.replace("ssh-", "").replace("ecdsa-sha2-nistp", "ecdsa-").replace("@openssh.com", "")
+}
+
+/// `socket` is an `IdentityAgent` path; `""` uses `SSH_AUTH_SOCK` from `env`.
+priv fn agent_text(socket: str, env: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("ssh-add")
+    cmd.args = ["-L"]
+    cmd.timeout_ns = 5_000_000_000
+    if !socket.is_empty() {
+        let vars = [e.clone() for e in env if !e.starts_with("SSH_AUTH_SOCK=")]
+        vars.push("SSH_AUTH_SOCK=$socket")
+        cmd.env = .Some(vars)
+    }
+    // ssh-add exits 1 for an agent with no keys and 2 when it can't reach one.
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    match out.status {
+        .Code(0) => .Some(out.stdout),
+        .Code(1) => .Some(""),
+        _ => .None,
+    }
+}
+
+/// The agent's keys first, then `.pub` files in `ssh_dir` and `saved_dir` that it does not hold.
+pub fn list(ssh_dir: str, socket: str, env: Vec<str>) -> Keys needs { std.sys.Fs, std.sys.Process } {
+    let text = agent_text(socket, env)
+    let keys: Vec<Key> = []
+    if text is .Some(t) {
+        for line in t.lines() {
+            if parse_key(line) is .Some(k) { keys.push(Key { in_agent: true, ..k }) }
+        }
+    }
+    let agent: Agent = if text is .None { .Unreachable } else if keys.is_empty() { .Empty } else { .Ready }
+    for dir in [ssh_dir.clone(), saved_dir(ssh_dir)] {
+        let entries = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if !e.name.ends_with(".pub") { continue }
+            let path = "$dir/${e.name}"
+            let .Some(k) = parse_key(std.sys.Fs.read_text(path) ?? "") else { continue }
+            let known = false
+            for old in mut keys {
+                if old.blob == k.blob {
+                    known = true
+                    if old.path is .None { old.path = .Some(path.clone()) }
+                }
+            }
+            if !known { keys.push(Key { path: .Some(path), ..k }) }
+        }
+    }
+    Keys { agent, keys }
+}
+
+/// Where public keys that exist only in the agent are kept, so a config can name them.
+pub fn saved_dir(ssh_dir: str) -> str { "$ssh_dir/agent-keys" }
+
+priv fn file_name(k: Key) -> str {
+    let out = ""
+    for i in 0..k.comment.len() {
+        let c = k.comment.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if ok { out.push(k.comment[i..i + 1]) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    let id = std.enc.base64_str(k.blob[k.blob.len() - 9..k.blob.len()], .UrlNoPad)
+    if out.is_empty() { "key-$id" } else { "$out-$id" }
+}
+
+/// The path to put in `IdentityFile` for `k`. When the private key is on disk that is the private
+/// key's path; otherwise it is the public key's, which makes ssh ask the agent for exactly that
+/// key. A key known only to the agent gets its public half saved first.
+pub fn identity_file(k: Key, ssh_dir: str) -> str needs { std.sys.Fs } fails { SaveError } {
+    if k.path is .Some(p) {
+        let private = p[0..p.len() - 4].clone()
+        return if std.sys.Fs.exists(private) ?? false { private } else { p.clone() }
+    }
+    let path = "${saved_dir(ssh_dir)}/${file_name(k)}.pub"
+    try {
+        std.sys.Fs.make_dir_all(saved_dir(ssh_dir))?
+        std.sys.write_text(path, "${k.algo} ${k.blob} ${k.comment}\n")?
+    } catch {
+        std.sys.IoError { path, .. } => fail SaveError { reason: "Can't save the public key to $path" },
+    }
+    path
+}

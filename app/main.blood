@@ -1,0 +1,173 @@
+/// sshcm: a terminal manager for the hosts in your ssh config.
+namespace app
+
+const USAGE: str = "usage: sshcm [--dir DIR] [SEARCH...]\n\nManages the hosts in ~/.ssh/config and ~/.ssh/config.d.\n  --dir DIR   use DIR/config instead of ~/.ssh/config\n  SEARCH      start with this search, e.g. sshcm '#prod'\n"
+
+const WATCH_NS: u64 = 1_500_000_000
+
+/// Lists keys now and then whenever `ctl` asks for a socket; keeps looking until it sends `.None`.
+priv fn watch_keys(dir: str, env: Vec<str>, ctl: std.sync.Channel<Option<str>>, out: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    let watching = false
+    let socket = ""
+    while true {
+        let got = ctl.recv_timeout(if watching { WATCH_NS } else { 60_000_000_000 })
+        match move got {
+            .Ok(next) => {
+                watching = next is .Some(_)
+                socket = next.clone() ?? ""
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => return,
+        }
+        if !watching { continue }
+        if out.send(.Keys(sshagent.list(dir, socket, env))) is .Err(_) { return }
+        let _ = waker.wake()
+    }
+}
+
+/// Runs `argv` on this terminal and waits. Ctrl-C reaches the child, not us.
+priv fn run_here(argv: Vec<str>) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let guard = std.sys.Signals.open([.Int, .Quit])?
+    defer std.sys.Signals.close(move guard)?
+    std.sys.run_raw_inherit(
+        std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(a)) for a in argv]),
+        std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true },
+    )?
+}
+
+priv fn leave_for(mut s: App, to: Leave, custom: bool) needs { std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let argv: Vec<str> = []
+    match to {
+        .Ssh { alias } => {
+            argv.push("ssh")
+            if custom {
+                argv.push("-F")
+                argv.push(s.tree.files[0].path.clone())
+            }
+            argv.push("--")
+            argv.push(alias.clone())
+        },
+        .Edit { path, line } => {
+            let editor = std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? "vi"
+            // EDITOR may carry arguments, like "code --wait".
+            argv = [w.clone() for w in editor.split(" ") if !w.is_empty()]
+            if argv.is_empty() { argv.push("vi") }
+            let name = argv[0].split("/")
+            let takes_line: Vec<str> = ["vi", "vim", "nvim", "nano", "emacs"]
+            if takes_line.contains(name[name.len() - 1]) { argv.push("+$line") }
+            argv.push(path.clone())
+        },
+    }
+    let end = run_here(argv) catch { std.sys.IoError { .. } => return s.complain("Couldn't start ${argv[0]}") }
+    if to is .Ssh { alias } {
+        // 255 is ssh's own failure; its message would vanish behind the next screen.
+        if end == .Code(255) {
+            std.sys.Stdio.eprintln("\nssh couldn't stay connected to $alias. Press Enter to go back.")
+            let _ = std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0
+            s.complain("ssh to $alias failed")
+        } else {
+            s.say("Back from $alias")
+        }
+    } else {
+        s.reload("Reloaded")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if home.is_empty() {
+            std.sys.Stdio.eprintln("sshcm: HOME is not set")
+            return 1
+        }
+        let dir = "$home/.ssh"
+        let custom = false
+        let query: Vec<str> = []
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--help" || args[i] == "-h" {
+                std.sys.Stdio.write_out(USAGE) ?? ()
+                return 0
+            }
+            if args[i] == "--dir" && i + 1 < args.len() {
+                dir = std.sys.Fs.resolve(args[i + 1]) ?? args[i + 1].clone()
+                custom = true
+                i += 1
+            } else if args[i].starts_with("--") {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            } else {
+                query.push(args[i].clone())
+            }
+            i += 1
+        }
+        let env = ["${e.0}=${e.1}" for e in std.sys.Env.vars()]
+        let tree = try { sshconf.load(dir, home, env)? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("sshcm: can't read $path")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("sshcm: a config file is not UTF-8 text")
+                return 1
+            },
+        }
+        let s = App.new(move tree, env.clone(), std.text.join(query, " "))
+        while true {
+            let status = session(mut s, dir, env)
+            if status != 0 {
+                std.sys.Stdio.eprintln("sshcm: needs an interactive terminal")
+                return 1
+            }
+            let .Some(to) = std.mem.take(mut s.leave) else { return 0 }
+            leave_for(mut s, to, custom)
+        }
+        0
+    }
+}
+
+/// Passes a change of `watch` on to the watching task.
+priv fn tell_watcher(mut s: App, ctl: std.sync.Channel<Option<str>>) {
+    if s.watch == s.watched { return }
+    s.watched = s.watch.clone()
+    let _ = ctl.send(s.watch.clone())
+}
+
+/// One stretch of the TUI, until the user quits or leaves for ssh or the editor.
+priv fn session(mut s: App, dir: str, env: Vec<str>) -> i32 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys,
+} {
+    let config = tui.RunConfig { title: "sshcm" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(move inbox)
+    let ctl = std.sync.Channel.new<Option<str>>(16)
+    defer std.sync.Channel.release(move ctl)
+    let waker = wake.waker()
+    let status: i32 = 0
+    scope {
+        let watcher = fork { watch_keys(dir, env, ctl, inbox, waker) }
+        status = tui.run(
+            mut rt, mut s, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg =>
+                let act = s.on_msg(move msg)
+                tell_watcher(mut s, ctl)
+                act
+            },
+            { mut s, ev, rx =>
+                let act = s.on_event(ev, rx)
+                tell_watcher(mut s, ctl)
+                act
+            },
+        )
+        std.sync.Channel.close(ctl)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move watcher)
+    }
+    status
+}

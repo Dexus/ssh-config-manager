@@ -1,0 +1,298 @@
+/// Drives the app without a terminal: keys go in, the drawn screen and the files come out.
+namespace app
+
+priv fn press(mut s: App, code: u32) needs { std.sys.Fs, std.sys.Process } {
+    let _ = s.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }, b"")
+}
+
+priv fn type_text(mut s: App, text: str) needs { std.sys.Fs, std.sys.Process } {
+    for c in text.chars() {
+        let code: u32 = c
+        press(mut s, code)
+    }
+}
+
+priv fn screen(mut s: App, cols: u16, rows: u16) -> str {
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    t.draw { mut v => draw(mut s, mut v) }
+    t.text()
+}
+
+const TWO: str = "# first\nHost a\n    HostName a.example\n\nHost b\n    # tags: prod\n    ProxyJump a\n\nHost *\n    User me\n"
+
+test "window keeps the selection visible" {
+    assert window(0, 0, 5) == (0, 0) && window(3, 10, 5) == (0, 5) && window(9, 10, 5) == (5, 10) && window(2, 3, 0) == (2, 3)
+}
+
+test "search, edit, move and delete through the keyboard" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", TWO)?
+        let s = App.new(sshconf.load(dir, dir)?, [], "#prod")
+        assert s.rows.len() == 1 && screen(mut s, 120, 20).contains("#prod")
+
+        // Note is the fourth field.
+        press(mut s, 'e')
+        for _ in 0..3 { press(mut s, terminal.KEY_DOWN) }
+        press(mut s, terminal.KEY_ENTER)
+        type_text(mut s, "careful")
+        press(mut s, terminal.KEY_ENTER)
+        assert screen(mut s, 80, 24).contains("not saved")
+        press(mut s, 's')
+        assert s.screen is .List && !s.failed
+        assert std.sys.Fs.read_text("$dir/config")? == TWO.replace("    # tags: prod\n", "    # tags: prod\n    # note: careful\n")
+
+        press(mut s, 'm')
+        type_text(mut s, "work/eu")
+        press(mut s, terminal.KEY_ENTER)
+        assert !s.failed
+        assert std.sys.Fs.read_text("$dir/config.d/work/eu.conf")?.starts_with("Host b\n")
+        assert !std.sys.Fs.read_text("$dir/config")?.contains("Host b")
+
+        press(mut s, 'd')
+        assert screen(mut s, 80, 24).contains("Delete this host?")
+        press(mut s, 'y')
+        assert s.rows.is_empty() && std.sys.Fs.read_text("$dir/config.d/work/eu.conf")?.trim().is_empty()
+    }
+}
+
+test "an alias that already exists is refused, and a jump chain keeps its order" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", TWO)?
+        let s = App.new(sshconf.load(dir, dir)?, [], "")
+        press(mut s, 'n')
+        press(mut s, terminal.KEY_ENTER)
+        type_text(mut s, "a")
+        press(mut s, terminal.KEY_ENTER)
+        press(mut s, 's')
+        assert s.failed && s.status.contains("already exists") && std.sys.Fs.read_text("$dir/config")? == TWO
+        s.form.draft.head = "c"
+        while s.form.name_of(s.form.fields()[s.form.sel]) != "ProxyJump" { press(mut s, terminal.KEY_DOWN) }
+        press(mut s, terminal.KEY_ENTER)
+        for hop in ["b", "a", "root@gate:2222"] {
+            type_text(mut s, hop)
+            press(mut s, ' ')
+        }
+        press(mut s, terminal.KEY_ENTER)
+        assert s.form.option("ProxyJump") == "b,a,root@gate:2222"
+        press(mut s, 's')
+        assert !s.failed && std.sys.Fs.read_text("$dir/config")?.contains("\n\nHost c\n    ProxyJump b,a,root@gate:2222\n\nHost *\n")
+    }
+}
+
+test "the jump picker keeps what it doesn't change and takes typed text on Enter" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", "Host a\n    ProxyJump none\n")?
+        let s = App.new(sshconf.load(dir, dir)?, [], "")
+        press(mut s, 'e')
+        while s.form.name_of(s.form.fields()[s.form.sel]) != "ProxyJump" { press(mut s, terminal.KEY_DOWN) }
+        press(mut s, terminal.KEY_ENTER)
+        press(mut s, terminal.KEY_ENTER)
+        assert s.form.option("ProxyJump") == "none" && !s.form.dirty
+        press(mut s, terminal.KEY_ENTER)
+        type_text(mut s, "root@gate:2222")
+        press(mut s, terminal.KEY_ENTER)
+        assert s.form.option("ProxyJump") == "root@gate:2222"
+    }
+}
+
+test "with a folder selected, a new host starts in it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$dir/config.d")?
+        std.sys.write_text("$dir/config.d/work.conf", "Host w\n")?
+        let s = App.new(sshconf.load(dir, dir)?, [], "")
+        press(mut s, terminal.KEY_TAB)
+        press(mut s, terminal.KEY_END)
+        press(mut s, 'n')
+        assert s.form.folder == "work"
+    }
+}
+
+test "every screen draws at any size" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", TWO)?
+        let screens: Vec<Screen> = [.List, .Form, .Pick, .Delete, .NewFolder, .Text]
+        for text in [TWO, ""] {
+            std.sys.write_text("$dir/config", text)?
+            let s = App.new(sshconf.load(dir, dir)?, [], "")
+            for searching in [false, true] {
+                s.searching = searching
+                for sc in screens {
+                    s.screen = sc
+                    for size in [(1u16, 1u16), (10u16, 3u16), (40u16, 9u16), (80u16, 24u16), (200u16, 60u16)] {
+                        let _ = screen(mut s, size.0, size.1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "slash opens the search however the terminal reports it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", TWO)?
+        // Plain; then a German layout (Shift+7) and a US numpad under the Kitty protocol, as raw terminal bytes.
+        for bytes in ["/", "\u{1b}[55:47;2;47u", "\u{1b}[57410;1;47u"] {
+            let s = App.new(sshconf.load(dir, dir)?, [], "")
+            let t = tui.TestApp.new<Msg>(80, 24)
+            for ev in t.feed_bytes(bytes) {
+                let _ = s.on_event(ev, b"")
+            }
+            assert s.searching
+        }
+    }
+}
+
+test "pressing Shift alone does nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let s = App.new(sshconf.load("/nonexistent", "/nonexistent")?, [], "")
+        s.screen = .Text
+        let t = tui.TestApp.new<Msg>(80, 24)
+        let seen = t.feed_bytes("\u{1b}[57441;2u")
+        assert seen.len() > 0
+        for ev in seen { let _ = s.on_event(ev, b"") }
+        assert s.screen is .Text
+    }
+}
+
+test "f makes a folder and every level above it, and n then adds a host there" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", TWO)?
+        let s = App.new(sshconf.load(dir, dir)?, [], "")
+        for bad in ["", "a/b/c/d", "a//b", "a b"] {
+            press(mut s, 'f')
+            type_text(mut s, bad)
+            press(mut s, terminal.KEY_ENTER)
+            assert s.failed && s.screen is .NewFolder
+            press(mut s, terminal.KEY_ESCAPE)
+        }
+        press(mut s, 'f')
+        type_text(mut s, "path/to/level")
+        press(mut s, terminal.KEY_ENTER)
+        assert !s.failed && s.screen is .List
+        for f in ["path", "path/to", "path/to/level"] { assert std.sys.Fs.read_text("$dir/config.d/$f.conf")? == "" }
+        assert s.folders[s.folder].folder == .Named("path/to/level")
+        // One Include line covers all three.
+        assert std.sys.Fs.read_text("$dir/config")?.split("Include ").len() == 2
+        let again = App.new(sshconf.load(dir, dir)?, [], "")
+        assert again.folders.len() == 5
+        press(mut s, 'n')
+        press(mut s, terminal.KEY_ENTER)
+        type_text(mut s, "x")
+        press(mut s, terminal.KEY_ENTER)
+        press(mut s, 's')
+        assert !s.failed && std.sys.Fs.read_text("$dir/config.d/path/to/level.conf")? == "Host x\n"
+        press(mut s, 'f')
+        type_text(mut s, "path/to")
+        press(mut s, terminal.KEY_ENTER)
+        assert s.failed && s.status.contains("already exists")
+    }
+}
+
+test "each option has its own row: choices step, text is typed, repeats get a second row" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sshcm")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$dir/config", "Host a\n    ForwardAgent /tmp/a.sock\n    LocalForward 1 b:1\n")?
+        let s = App.new(sshconf.load(dir, dir)?, [], "")
+        press(mut s, 'e')
+        // Folder, Aliases, Tags, Note, the free row, a target for each forward, and the empty
+        // LocalForward pair below the filled one.
+        assert s.form.fields().len() == KNOWN.len() + 9
+
+        go_to(mut s, "serveralivei")
+        assert screen(mut s, 80, 24).contains("ServerAliveInterval")
+        press(mut s, terminal.KEY_ENTER)
+        type_text(mut s, "30")
+        press(mut s, terminal.KEY_ENTER)
+        go_to(mut s, "stricthost")
+        for want in ["yes", "accept-new", "ask", "no", "", "yes"] {
+            press(mut s, terminal.KEY_ENTER)
+            assert s.form.option("StrictHostKeyChecking") == want
+        }
+        go_to(mut s, "localforward")
+        for _ in 0..3 { press(mut s, terminal.KEY_DOWN) }
+        fill(mut s, "b:2")
+        press(mut s, 's')
+        assert s.failed && s.status.contains("needs a port") && s.form.name_of(s.form.fields()[s.form.sel]) == "LocalForward port"
+        fill(mut s, "2")
+        // The next empty pair is there; a port alone is not enough for this one.
+        for _ in 0..2 { press(mut s, terminal.KEY_DOWN) }
+        fill(mut s, "3")
+        press(mut s, 's')
+        assert s.failed && s.status.contains("needs a target")
+        fill(mut s, "b:3")
+        // This one is a SOCKS proxy without a target.
+        go_to(mut s, "remoteforward port")
+        fill(mut s, "9000")
+        // A path is none of yes and no, so Enter edits it.
+        go_to(mut s, "forwardagent")
+        press(mut s, terminal.KEY_ENTER)
+        assert s.form.input is .Some(_)
+        press(mut s, terminal.KEY_ESCAPE)
+        press(mut s, 's')
+        assert !s.failed
+        let text = std.sys.Fs.read_text("$dir/config")?
+        for l in ["ForwardAgent /tmp/a.sock", "LocalForward 1 b:1", "LocalForward 2 b:2", "LocalForward 3 b:3", "RemoteForward 9000", "ServerAliveInterval 30", "StrictHostKeyChecking yes"] {
+            assert text.contains("    $l\n")
+        }
+    }
+}
+
+priv fn fill(mut s: App, text: str) needs { std.sys.Fs, std.sys.Process } {
+    press(mut s, terminal.KEY_ENTER)
+    type_text(mut s, text)
+    press(mut s, terminal.KEY_ENTER)
+}
+
+test "a forward splits into port and target, and an untouched one stays as written" {
+    assert split_forward("8080 localhost:80") == ("8080", "localhost:80")
+    assert split_forward("\"/tmp/a b\" \t localhost:80 # c") == ("\"/tmp/a b\"", "localhost:80 # c")
+    assert split_forward(" b:1") == ("", "b:1") && split_forward("9000") == ("9000", "") && split_forward("") == ("", "")
+    let f = no_form()
+    f.draft.opts.push(sshconf.Opt { name: "LocalForward", value: "1   b:1", line: .None })
+    f.set(.Opt(0), "1")
+    f.set(.Target(0), "b:1")
+    assert f.draft.opts[0].value == "1   b:1" && !f.dirty
+    f.set(.Opt(0), "")
+    f.set(.Target(0), "")
+    assert f.draft.opts[0].value.is_empty()
+}
+
+priv fn go_to(mut s: App, option: str) needs { std.sys.Fs, std.sys.Process } {
+    press(mut s, '/')
+    type_text(mut s, option)
+    press(mut s, terminal.KEY_ENTER)
+}
+
+test "finding an option by what it does, or not at all" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let s = App.new(sshconf.load("/nonexistent", "/nonexistent")?, [], "")
+        press(mut s, 'n')
+        go_to(mut s, "kerberos")
+        assert s.form.name_of(s.form.fields()[s.form.sel]) == "GSSAPIAuthentication"
+        go_to(mut s, "no such thing")
+        assert s.form.name_of(s.form.fields()[s.form.sel]) == "Other option"
+    }
+}
