@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// The ssh options the host form offers, one row each: every keyword in ssh_config(5) of
 /// OpenSSH 10.6 that belongs to a host.
 namespace app

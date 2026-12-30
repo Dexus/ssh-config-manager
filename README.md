@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # sshcm
 
 A terminal manager for the hosts in your SSH config. The config files stay the only source of
@@ -75,3 +77,7 @@ Press `/`. Every word must match.
 - `app`: `state.blood`, `update.blood` (input and saving), `view.blood`, `main.blood`
 
 `blood check && blood test`
+
+## License
+
+[MIT](LICENSE)

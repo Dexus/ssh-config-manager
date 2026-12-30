@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// Keyboard and mouse input, and everything that writes to disk.
 namespace app
 

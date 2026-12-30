@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// Reads and edits OpenSSH client config without losing comments or formatting.
 Package {
     name: "sshconf"

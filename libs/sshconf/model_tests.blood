@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 namespace sshconf
 
 const SAMPLE: str = "# mine\nUser=root\n\n# Web box\nHost web web.lan\n    # tags: prod, web\n    HostName 10.0.0.1 # main\n\tPort 2222\n\n    # keep me\n\nMatch host \"a b\" exec true\n  User x\nHost *\n    ServerAliveInterval 30\n"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 namespace sshconf
 
 test "globs and folders" {

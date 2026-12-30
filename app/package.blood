@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 Package {
     name: "app"
     version: "0.1.0"

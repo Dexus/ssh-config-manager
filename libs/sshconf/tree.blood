@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// The config files ssh reads, as folders. Folder `customers/acme` is the file
 /// `config.d/customers/acme.conf`; the main config is folder `""`.
 namespace sshconf

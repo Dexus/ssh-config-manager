@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// Search over hosts. Every word must match:
 ///   web           part of an alias, address, user, tag, folder or note
 ///   #prod         a tag starting with "prod"

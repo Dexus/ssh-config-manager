@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// Draws the whole screen from the state.
 namespace app
 

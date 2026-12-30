@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// Lists the public keys an ssh-agent holds and the ones on disk.
 Package {
     name: "sshagent"

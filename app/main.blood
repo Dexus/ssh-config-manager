@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /// sshcm: a terminal manager for the hosts in your ssh config.
 namespace app
 
